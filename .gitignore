@@ -1,0 +1,7 @@
+/backend/data/
+/dist/
+/dist-electron/
+/node_modules/
+/.env
+/.env.dingtalk.local
+npm-debug.log*

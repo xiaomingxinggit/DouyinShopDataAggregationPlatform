@@ -1,0 +1,36 @@
+# 罗盘三店经营数据采集
+
+油猴脚本在已登录的电商罗盘页面监听经营概况，通过 `GM_xmlhttpRequest` 分批上报。本机总控按店铺 ID 归档到 SQLite，通过 SSE 更新页面。总控采用 React 渲染，Web 和 Electron 入口共用同一套界面和本机服务。 [electron-vite-react](https://github.com/electron-vite/electron-vite-react)
+
+## 启动和查看
+
+1. 使用 Node.js 22.13 或更新版本，在项目根目录运行 `npm ci` 和 `npm run server`。
+2. 打开 [罗盘采集总控](http://127.0.0.1:28889/)，通过右上角入口安装或更新油猴脚本。
+3. 在已登录的浏览器打开 [电商罗盘经营概览](https://compass.jinritemai.com/shop)，展开采集面板，选择实时、近1天、近7天、近30天、狂欢季或自定义。自定义最晚选到昨天，起止日期都计入，最多 31 天。狂欢季使用在罗盘中实际选择过的活动。三店任务通过罗盘的「切换数据视角」进入已授权店铺，并沿用选定区间。
+4. 自动同步会将回包发送到总控。切换到手动同步时，在需要上报时点击「立即同步」。清除缓存只针对油猴脚本待同步队列。
+5. 回到总控的「经营概况」标签页，选择全部店铺或单家店铺，查看交易、结算、退款和流量指标。完整回包可在「采集归档」查看。
+
+| 本机入口 | 内容 |
+| --- | --- |
+| [经营概况](http://127.0.0.1:28889/api/compass/operation-status) | 各店最新指标和 `core_index_v3` 的分页回包。可用 `shopId` 筛选，用 `nextBefore` 继续查询 |
+| [采集状态](http://127.0.0.1:28889/api/compass/status) | 已识别店铺及各店采集记录数 |
+| [采集记录](http://127.0.0.1:28889/api/compass/events?limit=50) | 请求路径、方法、时间和归属店铺，支持 `shopId` 和游标 |
+
+采集仅归档 `GET /compass_api/shop/common/homepage/core_index_v3` 的脱敏 JSON 和日期、售卖类型、指标等查询条件。罗盘「指标配置」全选时，验证过的回包包含 48 项指标。历史归档保存在 `backend/data/compass.sqlite`。
+
+用 `npm test` 验证采集和归档，用 `npm run build` 构建 Web、Electron 主进程和 preload。需要启动桌面入口时，单独运行 `npm run desktop`。若通过 `PORT` 修改服务端口，同步修改脚本的本机地址。
+
+## 钉钉三店经营汇总
+
+在项目根目录创建 `.env`，填入钉钉群机器人的完整 Webhook 地址与加签密钥。Git 会忽略此文件。Web、Electron 和手动试发共用这份配置。
+
+```dotenv
+DINGTALK_WEBHOOK_URL=https://oapi.dingtalk.com/robot/send?access_token=你的访问令牌
+DINGTALK_SECRET=你的SEC加签密钥
+```
+
+重启 Web 或 Electron 总控，通过总控更新油猴脚本至 **0.6.0**。在罗盘选择周期并点击「一键采集三店」。同一任务的三家店铺全部同步归档后，后台会向钉钉群发送一条汇总。手动同步模式下，点「立即同步」后才会发送。
+
+汇总按店铺分段，并按交易、结算、退款和流量列出该次罗盘返回的指标。罗盘缺报会标明指标数。后台对同一组回包去重，发送失败时保留待发汇总并重试，结果可在总控服务日志查看。
+
+单独验证 Webhook 时，在项目根目录运行 `npm run dingtalk:send` 发送测试文本，或运行 `npm run dingtalk:send -- "自定义消息"` 发送指定文本。 [钉钉自定义机器人群消息接口](https://open.dingtalk.com/document/development/custom-robots-send-group-messages)

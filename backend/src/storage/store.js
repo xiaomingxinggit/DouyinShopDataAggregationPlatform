@@ -1,0 +1,258 @@
+const { mkdirSync } = require('node:fs')
+const { dirname } = require('node:path')
+const { DatabaseSync } = require('node:sqlite')
+
+const businessRows = 'is_business = 1 AND has_data = 1'
+const pageBytes = 5 * 1024 * 1024
+const CORE_PATH = '/compass_api/shop/common/homepage/core_index_v3'
+const coreRows = `${businessRows} AND json_extract(event_json, '$.method') = 'GET'
+  AND json_extract(event_json, '$.path') = '${CORE_PATH}'`
+const successfulCoreRows = `${coreRows}
+  AND json_extract(event_json, '$.status') BETWEEN 200 AND 299
+  AND json_type(event_json, '$.data.data') = 'object'
+  AND (json_type(event_json, '$.data.st') IS NULL
+    OR (json_type(event_json, '$.data.st') IN ('integer', 'real', 'text')
+      AND json_extract(event_json, '$.data.st') IN (0, '0')))`
+
+const eventsSchema = `
+  CREATE TABLE capture_events (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL,
+    shop_id TEXT NOT NULL REFERENCES capture_shops(id),
+    event_json TEXT NOT NULL,
+    has_data INTEGER NOT NULL,
+    is_business INTEGER NOT NULL,
+    UNIQUE (shop_id, id)
+  )
+`
+
+class CaptureStore {
+  constructor(databasePath) {
+    if (databasePath !== ':memory:') mkdirSync(dirname(databasePath), { recursive: true })
+    this.database = new DatabaseSync(databasePath)
+    try {
+      this.database.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON')
+      this.migrate()
+      this.writeShop = this.database.prepare(`
+        INSERT INTO capture_shops (id, name) VALUES (?, ?)
+        ON CONFLICT (id) DO UPDATE SET name = excluded.name
+        WHERE capture_shops.name <> excluded.name
+      `)
+      this.insertEvent = this.database.prepare(`
+        INSERT INTO capture_events (id, shop_id, event_json, has_data, is_business)
+        VALUES (?, ?, ?, ?, 1) ON CONFLICT (shop_id, id) DO NOTHING
+      `)
+      this.readShops = this.database.prepare(`
+        SELECT s.id, s.name, COUNT(e.sequence) AS total,
+               COALESCE(SUM(e.has_data), 0) AS withData,
+               COUNT(CASE WHEN ${coreRows} THEN 1 END) AS businessCount
+        FROM capture_shops AS s
+        LEFT JOIN capture_events AS e ON e.shop_id = s.id
+        GROUP BY s.id
+        ORDER BY s.rowid
+      `)
+      this.readLatestSnapshot = this.database.prepare(`
+        SELECT json_extract(event_json, '$.recordedAt') AS recordedAt,
+               json_extract(event_json, '$.data.data') AS data,
+               json_extract(event_json, '$.query') AS query
+        FROM capture_events
+        WHERE shop_id = ? AND ${successfulCoreRows}
+        ORDER BY recordedAt DESC, sequence DESC
+        LIMIT 1
+      `)
+      this.readSummaryCapture = this.database.prepare(`
+        SELECT s.name, e.event_json FROM capture_events AS e
+        JOIN capture_shops AS s ON s.id = e.shop_id
+        WHERE e.shop_id = ? AND e.id = ? AND ${successfulCoreRows}
+      `)
+      this.readSummaryKey = this.database.prepare('SELECT capture_key FROM capture_summaries WHERE id = ?')
+      this.insertSummary = this.database.prepare(`
+        INSERT INTO capture_summaries (id, capture_key, content, available_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING
+      `)
+      this.claimSummary = this.database.prepare(`
+        UPDATE capture_summaries SET available_at = ?
+        WHERE id = (
+          SELECT id FROM capture_summaries WHERE sent_at IS NULL AND available_at <= ?
+          ORDER BY available_at, rowid LIMIT 1
+        ) RETURNING id, content
+      `)
+      this.markSummarySent = this.database.prepare(`
+        UPDATE capture_summaries SET sent_at = ?, content = '' WHERE id = ?
+      `)
+    } catch (error) {
+      this.database.close()
+      throw error
+    }
+  }
+
+  transact(write) {
+    this.database.exec('BEGIN IMMEDIATE')
+    try {
+      const result = write()
+      this.database.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.database.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  migrate() {
+    this.transact(() => {
+      this.database.exec('CREATE TABLE IF NOT EXISTS capture_shops (id TEXT PRIMARY KEY, name TEXT NOT NULL)')
+      const columns = this.database.prepare('PRAGMA table_info(capture_events)').all()
+      if (columns.length === 0) this.database.exec(eventsSchema)
+      else if (!columns.some(column => column.name === 'shop_id')) {
+        this.database.exec(`
+          INSERT INTO capture_shops (id, name) SELECT id, name FROM shop_binding WHERE slot = 1;
+          ALTER TABLE capture_events RENAME TO capture_events_single_shop;
+          ${eventsSchema};
+          INSERT INTO capture_events (sequence, id, shop_id, event_json, has_data, is_business)
+          SELECT sequence, id, (SELECT id FROM shop_binding WHERE slot = 1), event_json, has_data,
+                 COALESCE(json_extract(event_json, '$.host') = 'compass.jinritemai.com'
+                   AND (json_extract(event_json, '$.path') GLOB '/compass_api/shop/*'
+                     OR json_extract(event_json, '$.path') = '/compass_api/config_center/shop/metric_config'), 0)
+          FROM capture_events_single_shop;
+          DROP TABLE capture_events_single_shop;
+        `)
+      }
+      this.database.exec(`
+        CREATE INDEX IF NOT EXISTS capture_events_shop_sequence ON capture_events (shop_id, sequence);
+        CREATE INDEX IF NOT EXISTS capture_events_business_sequence ON capture_events (sequence)
+          WHERE ${businessRows};
+        CREATE INDEX IF NOT EXISTS capture_events_shop_business_sequence ON capture_events (shop_id, sequence)
+          WHERE ${businessRows};
+        CREATE INDEX IF NOT EXISTS capture_events_business_snapshot ON capture_events (
+          shop_id, json_extract(event_json, '$.path'), json_extract(event_json, '$.recordedAt') DESC, sequence DESC
+        ) WHERE ${businessRows};
+        CREATE TABLE IF NOT EXISTS capture_summaries (
+          id TEXT PRIMARY KEY,
+          capture_key TEXT NOT NULL UNIQUE,
+          content TEXT NOT NULL,
+          available_at INTEGER NOT NULL,
+          sent_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS capture_summaries_pending ON capture_summaries (available_at) WHERE sent_at IS NULL;
+      `)
+    })
+  }
+
+  registerShops(shops) {
+    return this.transact(() => shops.reduce((applied, shop) =>
+      applied + Number(this.writeShop.run(shop.id, shop.name).changes), 0))
+  }
+
+  save(shop, events) {
+    return this.transact(() => {
+      const shopChanged = this.writeShop.run(shop.id, shop.name).changes > 0
+      let applied = 0
+      for (const event of events) {
+        const hasData = Object.hasOwn(event, 'data') ? 1 : 0
+        applied += Number(this.insertEvent.run(event.id, shop.id, JSON.stringify(event), hasData).changes)
+      }
+      return { applied, shopChanged }
+    })
+  }
+
+  status() {
+    const shops = this.readShops.all()
+    const first = shops[0]
+    return {
+      shop: first ? { id: first.id, name: first.name } : null,
+      shops,
+      total: shops.reduce((sum, shop) => sum + shop.total, 0),
+      withData: shops.reduce((sum, shop) => sum + shop.withData, 0),
+      businessCount: shops.reduce((sum, shop) => sum + shop.businessCount, 0),
+    }
+  }
+
+  operationStatus(limit, before, shopId) {
+    const { shops } = this.status()
+    const selected = shopId === null ? shops : shops.filter(shop => shop.id === shopId)
+    return {
+      shops,
+      ...this.list(limit, before, shopId, true),
+      latestCore: this.latestSnapshots(selected),
+    }
+  }
+
+  latestSnapshots(shops) {
+    const snapshots = []
+    for (const shop of shops) {
+      const result = this.readLatestSnapshot.get(shop.id)
+      if (!result) continue
+      const snapshot = { shopId: shop.id, recordedAt: result.recordedAt, data: JSON.parse(result.data) }
+      if (result.query) snapshot.query = JSON.parse(result.query)
+      snapshots.push(snapshot)
+    }
+    return snapshots
+  }
+
+  summaryCapture(shopId, eventId) {
+    const row = this.readSummaryCapture.get(shopId, eventId)
+    if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
+  }
+
+  queueSummary(id, captureKey, content) {
+    this.insertSummary.run(id, captureKey, content, Date.now())
+    const saved = this.readSummaryKey.get(id)
+    return !saved || saved.capture_key === captureKey
+  }
+
+  nextSummary(now, reservedUntil) {
+    return this.claimSummary.get(reservedUntil, now)
+  }
+
+  finishSummary(id) {
+    this.markSummarySent.run(Date.now(), id)
+  }
+
+  list(limit, before, shopId, businessOnly = false) {
+    const filters = []
+    const params = []
+    if (before !== null) {
+      filters.push('e.sequence < ?')
+      params.push(before)
+    }
+    if (shopId !== null) {
+      filters.push('e.shop_id = ?')
+      params.push(shopId)
+    }
+    if (businessOnly) filters.push(coreRows)
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : ''
+    const rows = this.database.prepare(`
+      SELECT e.sequence, e.shop_id, e.event_json, s.name
+      FROM capture_events AS e
+      JOIN capture_shops AS s ON s.id = e.shop_id
+      ${where}
+      ORDER BY e.sequence DESC
+      LIMIT ?
+    `).iterate(...params, limit + 1)
+
+    const events = []
+    let bytes = 0
+    let lastSequence = null
+    let nextBefore = null
+    for (const row of rows) {
+      const rowBytes = Buffer.byteLength(row.event_json)
+      if (events.length === limit || (events.length > 0 && bytes + rowBytes > pageBytes)) {
+        nextBefore = String(lastSequence)
+        break
+      }
+      events.push({ ...JSON.parse(row.event_json), shopId: row.shop_id, shopName: row.name })
+      bytes += rowBytes
+      lastSequence = row.sequence
+    }
+    const shop = shopId === null
+      ? this.database.prepare('SELECT id, name FROM capture_shops ORDER BY rowid LIMIT 1').get()
+      : this.database.prepare('SELECT id, name FROM capture_shops WHERE id = ?').get(shopId)
+    return { shop: businessOnly && shopId === null ? null : shop ?? null, events, nextBefore }
+  }
+
+  close() {
+    this.database.close()
+  }
+}
+
+module.exports = { CaptureStore, CORE_PATH }
