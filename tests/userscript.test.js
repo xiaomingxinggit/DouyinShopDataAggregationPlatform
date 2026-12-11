@@ -51,10 +51,10 @@ function realm(path, parent) {
   return { window, messages, timers, state }
 }
 
-function install(window, post, storage) {
+function install(window, post, storage, clock = Date) {
   runInNewContext(source, {
     window, unsafeWindow: window, GM_xmlhttpRequest: post,
-    URL, URLSearchParams, AbortSignal, TextEncoder, TextDecoder, crypto: webcrypto, console,
+    Date: clock, URL, URLSearchParams, AbortSignal, TextEncoder, TextDecoder, crypto: webcrypto, console,
     setTimeout, clearTimeout, setInterval: window.setInterval,
     ...(storage && {
       GM_getValue: (key, fallback) => storage.get(key) ?? fallback,
@@ -230,4 +230,68 @@ test('submits a resumed three-shop summary only after the selected captures are 
   startPage(200)
   await until(() => !storage.has(summaryKey))
   assert.deepEqual(uploads.slice(4), [{ endpoint: 'summary', body: cachedSummary }])
+})
+
+test('runs an overdue timed capture once after reload and leaves an active capture alone', async () => {
+  const scheduleKey = 'compass-collector-schedule'
+  const jobKey = 'compass-collector-shop-job'
+  const minutes = 2
+  const interval = minutes * 60_000
+  let now = Date.UTC(2026, 11, 11, 2)
+  const nextAt = now + interval
+  const clock = class extends Date { static now() { return now } }
+  const testShops = [firstShop.name, '测试乙店', '测试丙店']
+  const modal = '#ecom-login-account-modal'
+
+  async function openOverview(session) {
+    const page = realm('/shop')
+    const { document, location } = page.window
+    const querySelector = document.querySelector
+    const visible = () => [1]
+    document.querySelector = selector => selector === modal ? { getClientRects: visible } : querySelector(selector)
+    document.querySelectorAll = selector => selector.startsWith(modal + ' ')
+      ? testShops.map(name => ({ getClientRects: visible, querySelector: () => ({ textContent: name }) })) : []
+    page.window.sessionStorage = {
+      getItem: key => session.get(key), setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key),
+    }
+    let reloads = 0
+    location.reload = () => { reloads++ }
+    install(page.window, () => {}, new Map(), clock)
+    await page.window.fetch(accountPath)
+    await wait(10)
+    return { tick: () => page.timers.forEach(callback => callback()), reloads: () => reloads }
+  }
+
+  const session = new Map([[scheduleKey, JSON.stringify({ minutes, nextAt })]])
+  const opening = await openOverview(session)
+  opening.tick()
+  await wait(10)
+  assert.equal(session.has(jobKey), false)
+  assert.equal(JSON.parse(session.get(scheduleKey)).nextAt, nextAt)
+
+  const reloaded = await openOverview(session)
+  now = nextAt + 3 * interval + 10
+  await until(() => {
+    reloaded.tick()
+    return reloaded.reloads() === 1
+  })
+  const job = JSON.parse(session.get(jobKey))
+  const nextDeadline = now + interval
+  assert.deepEqual(job.targets.map(shop => shop.name), testShops)
+  assert.equal(JSON.parse(session.get(scheduleKey)).nextAt, nextDeadline)
+
+  now = nextDeadline + 1
+  reloaded.tick()
+  await wait(10)
+  assert.equal(reloaded.reloads(), 1)
+  assert.equal(JSON.parse(session.get(jobKey)).id, job.id)
+  assert.equal(JSON.parse(session.get(scheduleKey)).nextAt, nextDeadline)
+
+  const disabled = new Map([[scheduleKey, JSON.stringify({ minutes, nextAt: null })]])
+  const inactive = await openOverview(disabled)
+  inactive.tick()
+  await wait(10)
+  assert.equal(inactive.reloads(), 0)
+  assert.equal(disabled.has(jobKey), false)
+  assert.equal(JSON.parse(disabled.get(scheduleKey)).nextAt, null)
 })

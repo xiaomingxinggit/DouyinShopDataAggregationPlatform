@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音电商罗盘 单店监听
 // @namespace    douyin-shop-data-aggregation-platform
-// @version      0.6.1
+// @version      0.6.2
 // @description  监听罗盘经营概况，支持三店切换及自动或手动同步。
 // @updateURL    https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
 // @downloadURL  https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
@@ -31,6 +31,7 @@
     const worldTopic = 'compass-collector-world-' + documentId;
     const corePath = '/compass_api/shop/common/homepage/core_index_v3';
     const jobKey = 'compass-collector-shop-job';
+    const scheduleKey = 'compass-collector-schedule';
     const positionKey = 'compass-collector-panel-position';
     const syncModeKey = 'compass-collector-sync-mode';
     const rangeKey = 'compass-collector-range';
@@ -49,8 +50,12 @@
     const customDateType = '999';
     const promotionDateType = '100';
     const dayMilliseconds = 24 * 60 * 60 * 1000;
+    const minuteMilliseconds = 60 * 1000;
     const shanghaiDate = new Intl.DateTimeFormat('en', {
         timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+    const scheduleTime = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
     });
     const expectedMetrics = (
         'author_subsidy_amt deposit_pay_amt gpm income_amt net_income_amt net_pay_cnt pay_amt pay_cnt pay_combo_cnt pay_plat_cost_amt '
@@ -292,6 +297,7 @@
     let independentRange = '';
     let rangeChoice = 0;
     let task;
+    let schedule;
     let running = false;
     let cycle = 0;
     let panel;
@@ -756,6 +762,27 @@
         }
     }
 
+    function readSchedule() {
+        try {
+            const value = JSON.parse(page.sessionStorage.getItem(scheduleKey));
+            if (Number.isSafeInteger(value?.minutes) && value.minutes > 0
+                && (value.nextAt === null || (Number.isSafeInteger(value.nextAt) && Number.isFinite(new Date(value.nextAt).getTime())))) {
+                return value;
+            }
+        } catch {}
+    }
+
+    function saveSchedule(value) {
+        try {
+            page.sessionStorage.setItem(scheduleKey, JSON.stringify(value));
+            schedule = value;
+            return true;
+        } catch {
+            notify('浏览器暂时无法保存定时任务', 'error');
+            return false;
+        }
+    }
+
     function visible(element) {
         return element?.getClientRects().length > 0;
     }
@@ -1078,6 +1105,13 @@
         if (task) void advanceTask();
     }
 
+    function runScheduledTask() {
+        const now = Date.now();
+        if (!schedule?.nextAt || schedule.nextAt > now || !enabled || task || running || selectingRange || restoringRange
+            || panel?.customForm.hidden === false || !/^\/shop\/?$/.test(page.location.pathname) || !currentShop()) return;
+        if (saveSchedule({ minutes: schedule.minutes, nextAt: now + schedule.minutes * minuteMilliseconds })) void startTask();
+    }
+
     function renderPanel() {
         if (!panel) return;
         const owner = currentShop();
@@ -1110,6 +1144,15 @@
         panel.listen.textContent = enabled ? '暂停监听' : '开始监听';
         panel.listen.disabled = Boolean(task || running) || selectingRange;
         panel.start.disabled = Boolean(task || running) || selectingRange || editingDates;
+        panel.scheduleApply.textContent = schedule?.nextAt ? '更新间隔' : '启用定时';
+        panel.schedulePause.disabled = !schedule?.nextAt;
+        let scheduleStatus = '定时任务未启用';
+        if (schedule?.nextAt) {
+            if (!enabled) scheduleStatus = '监听恢复后继续定时采集';
+            else if (schedule.nextAt > Date.now()) scheduleStatus = `下次采集 ${scheduleTime.format(schedule.nextAt)}`;
+            else scheduleStatus = task || running ? '本轮结束后继续定时采集' : '等待启动本轮定时采集';
+        }
+        if (panel.scheduleStatus.textContent !== scheduleStatus) panel.scheduleStatus.textContent = scheduleStatus;
         panel.stop.hidden = !task && !running;
         panel.progress.hidden = !task;
         panel.progress.value = task?.index ?? 0;
@@ -1148,7 +1191,8 @@
                 progress{flex:auto;min-width:0;accent-color:#006ace}
                 #stop{color:#9b1c1c}
                 .settings{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:#48566b}
-                select{font:inherit;min-height:34px;padding:5px 7px;color:#1d1d1f;border:1px solid #d8dce3;border-radius:11px;background:#fff}
+                select,#schedule-minutes{font:inherit;min-height:34px;padding:5px 7px;color:#1d1d1f;border:1px solid #d8dce3;border-radius:11px;background:#fff}
+                #schedule-minutes{width:5rem}
                 .ranges{display:flex;gap:6px;flex-wrap:wrap}
                 .ranges button[aria-pressed="true"]{background:#e8f1ff;border-color:#8eb6ee;color:#084b9f;font-weight:600}
                 .custom-dates{display:flex;flex-wrap:wrap;gap:8px;padding:10px;border:1px solid #dfe5ee;border-radius:12px;background:#fff}
@@ -1206,6 +1250,15 @@
                         <button type="button" id="listen">暂停监听</button>
                         <button type="button" id="stop" hidden>停止任务</button>
                     </div>
+                    <div class="card">
+                        <form class="settings" id="schedule-form" aria-label="定时采集">
+                            <label for="schedule-minutes">间隔（分钟）</label>
+                            <input id="schedule-minutes" type="number" min="1" step="1" inputmode="numeric" required>
+                            <button type="submit" id="schedule-apply">启用定时</button>
+                            <button type="button" id="schedule-pause" disabled>暂停定时</button>
+                        </form>
+                        <p class="meta" id="schedule-status" role="status"></p>
+                    </div>
                 </main>
                 <footer><a href="http://127.0.0.1:28889/" target="_blank" rel="noopener noreferrer">打开本机总控</a></footer>
             </section>
@@ -1219,7 +1272,23 @@
             periodDates: get('period-dates'), customForm: get('custom-dates'), progress: get('progress'),
             step: get('step'), start: get('start'), stop: get('stop'), listen: get('listen'),
             mode: get('mode'), sync: get('sync'), clear: get('clear'), toasts: get('toasts'),
+            scheduleApply: get('schedule-apply'), schedulePause: get('schedule-pause'), scheduleStatus: get('schedule-status'),
             ranges: [...root.querySelectorAll('[data-range]')] };
+        const scheduleMinutes = get('schedule-minutes');
+        if (schedule) scheduleMinutes.value = String(schedule.minutes);
+        get('schedule-form').addEventListener('submit', event => {
+            event.preventDefault();
+            const minutes = scheduleMinutes.valueAsNumber;
+            const nextAt = Date.now() + minutes * minuteMilliseconds;
+            if (!Number.isSafeInteger(minutes) || minutes < 1 || !Number.isFinite(new Date(nextAt).getTime())) {
+                notify('请输入有效的整数分钟数', 'warning');
+                return;
+            }
+            if (saveSchedule({ minutes, nextAt })) renderPanel();
+        });
+        panel.schedulePause.addEventListener('click', () => {
+            if (schedule?.nextAt && saveSchedule({ minutes: schedule.minutes, nextAt: null })) renderPanel();
+        });
         updateToastPosition = () => {
             const bounds = host.getBoundingClientRect();
             const height = panel.toasts.offsetHeight + 8;
@@ -1389,6 +1458,7 @@
     if ((savedRange === 'custom' && customDates) || (savedRange === 'promotion' && campaign)) independentRange = savedRange;
     range = independentRange || (restoreRange ? savedRange : '1');
     restoreCache();
+    schedule = readSchedule();
     task = readTask();
     if (task) range = task.range;
     doc.addEventListener('DOMContentLoaded', mountPanel, { once: true });
@@ -1419,5 +1489,6 @@
         void flush();
         void submitSummary();
         renderPanel();
+        runScheduledTask();
     }, 750);
 })();
