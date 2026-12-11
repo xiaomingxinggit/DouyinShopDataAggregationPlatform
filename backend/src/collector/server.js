@@ -2,7 +2,7 @@ const { readFile } = require('node:fs/promises')
 const { createServer } = require('node:http')
 const { isIP } = require('node:net')
 const path = require('node:path')
-const { CaptureStore, CORE_PATH } = require('../storage/store.js')
+const { CaptureStore, CORE_PATH, productCaptures } = require('../storage/store.js')
 const { formatCompassSummary, readCompassMetrics } = require('../notifications/compass-summary.js')
 
 const HOST = '127.0.0.1'
@@ -48,6 +48,34 @@ const operatingFilters = {
   activity_id: /^\d{1,24}$/,
   index_name: selectionFilter,
   index_selected: /^[a-z0-9_,\-]{1,4096}$/i,
+}
+const productNumber = /^\d{1,10}$/
+const productFlag = /^(?:true|false|0|1)$/
+const productThreshold = /^-?\d{1,24}(?:\.\d{1,12})?$/
+const productCategories = /^[\d,\[\]" ]{1,512}$/
+const productFilters = {
+  ...operatingFilters,
+  data_type: /^shop_product_list$/,
+  scene_identity: /^shop_product_list_index_with_ad$/,
+  path: /^\/shop\/commodity\/product-list\/?$/,
+  sale_type: productNumber,
+  content_type: productNumber,
+  product_tab: productNumber,
+  page_no: productNumber,
+  page_size: productNumber,
+  sort_field: /^[a-z][a-z0-9_]{0,63}$/i,
+  is_asc: productFlag,
+  is_activity: productFlag,
+  new_version: productFlag,
+  only_abnormal: productFlag,
+  only_drop_gmv: productFlag,
+  only_drop_product_show: productFlag,
+  use_customize_gmv: productFlag,
+  use_customize_product_show: productFlag,
+  abnormal_threshold_gmv: productThreshold,
+  abnormal_threshold_product_show: productThreshold,
+  cate_ids: productCategories,
+  cate_ids_original: productCategories,
 }
 
 class RequestError extends Error {
@@ -143,18 +171,20 @@ function parseEvent(input) {
     throw new RequestError(400, '采集事件格式无效。')
   }
 
-  if (host.toLowerCase() !== COMPASS_HOST || route !== CORE_PATH || method !== 'GET') return null
+  if (host.toLowerCase() !== COMPASS_HOST || method !== 'GET') return null
+  const queryRecord = query !== null && typeof query === 'object' && !Array.isArray(query) ? query : {}
+  const product = productCaptures.find(capture => capture.path === route)
+  if (route !== CORE_PATH && (!product || (product.context && queryRecord[product.context[0]] !== product.context[1]))) return null
   const event = { id: id.toLowerCase(), recordedAt: new Date(instant).toISOString(), transport, method, host: host.toLowerCase(), path: safePath(route), status }
   if (phase !== undefined) event.phase = cleanData(phase)
   if (queryKeys !== undefined) {
     event.queryKeys = [...new Set(queryKeys.slice(0, 128).filter(key => typeof key === 'string'
       && /^[a-z0-9_.\-[\]]{1,80}$/i.test(key) && !isPrivateKey(key)))].sort()
   }
-  if (query !== null && typeof query === 'object' && !Array.isArray(query)) {
-    const selected = Object.entries(operatingFilters).filter(([key, pattern]) =>
-      typeof query[key] === 'string' && pattern.test(query[key]) && !controls.test(query[key]))
-    if (selected.length) event.query = Object.fromEntries(selected.map(([key]) => [key, query[key]]))
-  }
+  const filters = product ? productFilters : operatingFilters
+  const selected = Object.entries(filters).filter(([key, pattern]) =>
+    typeof queryRecord[key] === 'string' && pattern.test(queryRecord[key]) && !controls.test(queryRecord[key]))
+  if (selected.length) event.query = Object.fromEntries(selected.map(([key]) => [key, queryRecord[key]]))
   if (Object.hasOwn(input, 'data')) event.data = cleanData(input.data)
   return event
 }
@@ -242,6 +272,12 @@ function readShopId(url) {
   const shopId = url.searchParams.get('shopId')
   if (shopId !== null && !shopIdPattern.test(shopId)) throw new RequestError(400, 'shopId 不是有效店铺标识。')
   return shopId
+}
+
+function readArchiveKind(url) {
+  const kind = url.searchParams.get('kind')
+  if (kind !== null && kind !== 'overview' && kind !== 'products') throw new RequestError(400, '归档类型无效。')
+  return kind
 }
 
 function statusMessage(status) {
@@ -393,7 +429,8 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
         res.write(initialStatus)
         return
       }
-      writeJson(res, 200, route === eventsPath ? store.list(readLimit(url), readBefore(url), readShopId(url)) : store.status())
+      writeJson(res, 200, route === eventsPath
+        ? store.list(readLimit(url), readBefore(url), readShopId(url), readArchiveKind(url)) : store.status())
     } catch (error) {
       if (res.destroyed || res.headersSent) return
       req.resume()

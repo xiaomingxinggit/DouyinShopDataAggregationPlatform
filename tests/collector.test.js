@@ -71,7 +71,7 @@ async function subscribe(origin) {
   }
 }
 
-test('archives only core overview JSON for 3 shops across restarts and batch retries', async () => {
+test('archives core overview JSON for 3 shops across restarts and batch retries', async () => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'compass-collector-'))
   const databasePath = join(temporaryDirectory, 'compass.sqlite')
   const assets = join(temporaryDirectory, 'assets')
@@ -174,6 +174,75 @@ test('archives only core overview JSON for 3 shops across restarts and batch ret
     for (const file of [htmlFile, assetFile]) await rm(file, { force: true })
     await rmdir(assets)
     await rmdir(temporaryDirectory)
+  }
+})
+
+test('archives product-list responses by shop without changing operation summaries', async () => {
+  const collector = await listen(':memory:')
+  const productPath = '/compass_api/shop/product/product/product_list'
+  const dataRangePath = '/compass_api/config_center/data_range_v2'
+  const configPath = '/compass_api/config_center/shop/index_config'
+  const core = event({ data: { data: { pay_cnt: 7 } } })
+  const query = {
+    begin_date: '2026/12/10', end_date: '2026/12/10', page_no: '2', page_size: '10',
+    sale_type: '1', content_type: '2', product_tab: '0', index_selected: 'pay_amt',
+  }
+  const cellInfo = { product_info: { product_id_value: { value: { value: '123456789012345678' } } },
+    pay_amt: { index_values: { value: { value: 0, unit: 3 } } } }
+  const listed = event({ path: productPath, recordedAt: '2026-12-11T09:00:00.000Z',
+    query: { ...query, key_word: 'fixture-private-search', msToken: 'fixture-secret' },
+    data: { data: [{ cell_info: { ...cellInfo, cookie: 'fixture-secret' } }], page_result: { total: 12 } } })
+  const dates = event({ path: dataRangePath, query: { data_type: 'shop_product_list', path: '/shop/commodity/product-list' }, data: { data: {} } })
+  const config = event({ path: configPath, query: { scene_identity: 'shop_product_list_index_with_ad' },
+    data: { data: { index_group_list: [] } } })
+  const otherShopList = event({ path: productPath, data: { data: [], page_result: { total: 0 } } })
+
+  async function read(route) {
+    const response = await fetch(`${collector.origin}/api/compass/${route}`)
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+
+  try {
+    const accepted = await post(collector.origin, [core, listed, dates, config,
+      event({ path: productPath, method: 'POST', data: { data: [] } }),
+      event({ path: productPath, host: 'example.org', data: { data: [] } }),
+      event({ path: dataRangePath, query: { data_type: 'another_list' }, data: { data: {} } }),
+      event({ path: configPath, query: { scene_identity: 'another_scene' }, data: { data: {} } }),
+    ])
+    assert.deepEqual(await accepted.json(), { status: 'ok', received: 8, applied: 4, ignored: 4 })
+    assert.equal((await (await post(collector.origin, [otherShopList], { shop: secondShop })).json()).applied, 1)
+
+    const all = await read('events')
+    assert.equal(all.events.length, 5)
+    const status = await read('status')
+    assert.equal(status.total, 5)
+    assert.equal(status.withData, 5)
+    assert.equal(status.businessCount, 1)
+    const first = await read(`events?kind=products&shopId=${shop.id}&limit=1`)
+    assert.deepEqual(first.events.map(record => record.id), [config.id])
+    assert.match(first.nextBefore, /^\d+$/)
+    const rest = await read(`events?kind=products&shopId=${shop.id}&before=${first.nextBefore}`)
+    assert.deepEqual(rest.events.map(record => record.id), [dates.id, listed.id])
+    assert.equal(rest.nextBefore, null)
+    assert.deepEqual(rest.events.find(record => record.id === dates.id).query, dates.query)
+    const saved = rest.events.find(record => record.id === listed.id)
+    assert.equal(saved.shopId, shop.id)
+    assert.deepEqual(saved.query, query)
+    assert.deepEqual(saved.data, { data: [{ cell_info: cellInfo }], page_result: { total: 12 } })
+    assert.doesNotMatch(JSON.stringify(all), /fixture-secret|fixture-private-search/)
+
+    const overview = await read('events?kind=overview')
+    assert.deepEqual(overview.events.map(record => record.id), [core.id])
+    const operations = await read('operation-status')
+    assert.deepEqual(operations.events.map(record => record.id), [core.id])
+    assert.deepEqual(operations.latestCore.map(({ shopId, data }) => [shopId, data.pay_cnt]), [[shop.id, 7]])
+    const push = await read('summary/manual')
+    assert.equal(push.preview, null)
+    const invalid = await fetch(`${collector.origin}/api/compass/events?kind=unsupported`)
+    assert.equal(invalid.status, 400)
+  } finally {
+    await collector.close()
   }
 })
 

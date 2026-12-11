@@ -5,8 +5,18 @@ const { DatabaseSync } = require('node:sqlite')
 const businessRows = 'is_business = 1 AND has_data = 1'
 const pageBytes = 5 * 1024 * 1024
 const CORE_PATH = '/compass_api/shop/common/homepage/core_index_v3'
-const coreRows = `${businessRows} AND json_extract(event_json, '$.method') = 'GET'
-  AND json_extract(event_json, '$.path') = '${CORE_PATH}'`
+const productCaptures = [
+  { path: '/compass_api/shop/product/product/product_list' },
+  { path: '/compass_api/config_center/data_range_v2', context: ['data_type', 'shop_product_list'] },
+  { path: '/compass_api/config_center/shop/index_config', context: ['scene_identity', 'shop_product_list_index_with_ad'] },
+]
+const getBusinessRows = `${businessRows} AND json_extract(event_json, '$.method') = 'GET'`
+const coreRows = `${getBusinessRows} AND json_extract(event_json, '$.path') = '${CORE_PATH}'`
+const productRoutes = productCaptures.map(({ path, context }) => {
+  const route = `json_extract(event_json, '$.path') = '${path}'`
+  return context ? `(${route} AND json_extract(event_json, '$.query.${context[0]}') = '${context[1]}')` : route
+})
+const productRows = `${getBusinessRows} AND (${productRoutes.join(' OR ')})`
 const successfulCoreRows = `${coreRows}
   AND json_extract(event_json, '$.status') BETWEEN 200 AND 299
   AND json_type(event_json, '$.data.data') = 'object'
@@ -196,7 +206,7 @@ class CaptureStore {
     const selected = shopId === null ? shops : shops.filter(shop => shop.id === shopId)
     return {
       shops,
-      ...this.list(limit, before, shopId, true),
+      ...this.list(limit, before, shopId, 'overview'),
       latestCore: this.latestSnapshots(selected),
     }
   }
@@ -255,7 +265,7 @@ class CaptureStore {
     this.markSummarySent.run(Date.now(), id)
   }
 
-  list(limit, before, shopId, businessOnly = false) {
+  list(limit, before, shopId, kind) {
     const filters = []
     const params = []
     if (before !== null) {
@@ -266,7 +276,8 @@ class CaptureStore {
       filters.push('e.shop_id = ?')
       params.push(shopId)
     }
-    if (businessOnly) filters.push(coreRows)
+    if (kind === 'overview') filters.push(coreRows)
+    if (kind === 'products') filters.push(productRows)
     const where = filters.length ? `WHERE ${filters.join(' AND ')}` : ''
     const rows = this.database.prepare(`
       SELECT e.sequence, e.shop_id, e.event_json, s.name
@@ -294,7 +305,7 @@ class CaptureStore {
     const shop = shopId === null
       ? this.database.prepare('SELECT id, name FROM capture_shops ORDER BY rowid LIMIT 1').get()
       : this.database.prepare('SELECT id, name FROM capture_shops WHERE id = ?').get(shopId)
-    return { shop: businessOnly && shopId === null ? null : shop ?? null, events, nextBefore }
+    return { shop: kind === 'overview' && shopId === null ? null : shop ?? null, events, nextBefore }
   }
 
   close() {
@@ -302,4 +313,4 @@ class CaptureStore {
   }
 }
 
-module.exports = { CaptureStore, CORE_PATH }
+module.exports = { CaptureStore, CORE_PATH, productCaptures }

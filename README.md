@@ -1,6 +1,6 @@
 # 罗盘三店经营数据采集
 
-油猴脚本在已登录的电商罗盘页面监听经营概况，通过 `GM_xmlhttpRequest` 分批上报。本机总控按店铺 ID 归档到 SQLite，通过 SSE 更新页面。总控采用 React 渲染，Web 和 Electron 入口共用同一套界面和本机服务。 [electron-vite-react](https://github.com/electron-vite/electron-vite-react)
+油猴脚本在已登录的电商罗盘页面监听经营概况和商品列表，通过 `GM_xmlhttpRequest` 分批上报。本机总控按店铺 ID 归档到 SQLite，通过 SSE 更新页面。总控采用 React 渲染，Web 和 Electron 入口共用同一套界面和本机服务。 [electron-vite-react](https://github.com/electron-vite/electron-vite-react)
 
 ## 启动和查看
 
@@ -14,11 +14,17 @@
 | --- | --- |
 | [经营概况](http://127.0.0.1:28889/api/compass/operation-status) | 各店最新指标和 `core_index_v3` 的分页回包。可用 `shopId` 筛选，用 `nextBefore` 继续查询 |
 | [采集状态](http://127.0.0.1:28889/api/compass/status) | 已识别店铺及各店采集记录数 |
-| [采集记录](http://127.0.0.1:28889/api/compass/events?limit=50) | 请求路径、方法、时间和归属店铺，支持 `shopId` 和游标 |
+| [采集记录](http://127.0.0.1:28889/api/compass/events?limit=50) | 请求路径、方法、时间和归属店铺，支持 `shopId`、归档类型 `kind=overview` 或 `kind=products` 和游标 |
 
-采集仅归档 `GET /compass_api/shop/common/homepage/core_index_v3` 的脱敏 JSON 和日期、售卖类型、指标等查询条件。罗盘「指标配置」全选时，验证过的回包包含 48 项指标。历史归档保存在 `backend/data/compass.sqlite`。
+经营概况归档 `GET /compass_api/shop/common/homepage/core_index_v3` 的脱敏 JSON 和日期、售卖类型、指标等查询条件。罗盘「指标配置」全选时，验证过的回包包含 48 项经营指标。历史归档保存在 `backend/data/compass.sqlite`。
 
 用 `npm test` 验证采集和归档，用 `npm run build` 构建 Web、Electron 主进程和 preload。需要启动桌面入口时，单独运行 `npm run desktop`。若通过 `PORT` 修改服务端口，同步修改脚本的本机地址。
+
+## 商品列表监听
+
+在罗盘打开「商品 → 商品列表」，照常使用日期、筛选和分页。油猴脚本监听页面发起的商品列表、可选日期和指标配置请求，按当前店铺同步脱敏回包。商品指标和页数以罗盘实际返回为准。
+
+在总控进入「采集归档」，把「归档类型」切到「商品列表」，可以按店铺筛选并查看每条回包 JSON。商品回包归入商品列表，经营概况和钉钉三店汇总继续使用经营概况回包。
 
 ## 油猴脚本自动更新
 

@@ -9,6 +9,10 @@ const { runInNewContext } = require('node:vm')
 const origin = 'https://compass.jinritemai.com'
 const accountPath = '/ecomauth/loginv1/get_account_info'
 const metricPath = '/compass_api/shop/common/homepage/core_index_v3'
+const productPage = '/shop/commodity/product-list'
+const productPath = '/compass_api/shop/product/product/product_list'
+const dataRangePath = '/compass_api/config_center/data_range_v2'
+const productConfigPath = '/compass_api/config_center/shop/index_config'
 const source = readFileSync(join(__dirname, '../frontend/src/compass_collector.user.js'), 'utf8')
 const firstShop = { id: '10001', name: '测试店' }
 
@@ -134,6 +138,64 @@ test('reports only scoped business responses from same-origin frames and shop su
   await child.window.fetch(metricPath)
   await wait(15)
   assert.equal(events().length, 4)
+})
+
+test('captures passive product-list fetch and XHR only in the product page scope', async () => {
+  const top = realm(productPage)
+  const child = realm('/embedded-products', top)
+  top.window.postMessage = (data, target) => {
+    assert.equal(target, origin)
+    for (const deliver of top.messages) deliver({ origin, source: child.window, data })
+  }
+  top.window.XMLHttpRequest = class extends EventTarget {
+    open(_method, url) { this.responseURL = new URL(url, origin).href }
+    send() {
+      this.readyState = 4
+      this.status = 200
+      this.responseText = JSON.stringify({ data: { index_group_list: [] } })
+      this.dispatchEvent(new Event('loadend'))
+    }
+  }
+  const uploads = recordUploads(top.window)
+  install(child.window, () => assert.fail('A child frame must use the top queue'))
+  await top.window.fetch(accountPath)
+
+  const query = {
+    begin_date: '2026/12/10', end_date: '2026/12/10', page_no: '2', page_size: '10',
+    sale_type: '1', content_type: '2', product_tab: '0', index_selected: 'pay_amt',
+  }
+  const request = `${productPath}?${new URLSearchParams({
+    ...query, shop_id: firstShop.id, msToken: 'fixture-secret', key_word: 'fixture-private-search',
+  })}`
+  const row = { cell_info: { product_info: { product_id_value: { value: { value: '123456789012345678' } } },
+    pay_amt: { index_values: { value: { value: 0, unit: 3 } } } } }
+  child.state.nextMetric = Promise.resolve(jsonResponse({ data: [{ ...row, access_token: 'fixture-secret' }], page_result: { total: 12 } }))
+  const response = await child.window.fetch(request)
+  assert.equal((await response.json()).data[0].access_token, 'fixture-secret')
+  await top.window.fetch(`${dataRangePath}?${new URLSearchParams({ data_type: 'shop_product_list', path: productPage })}`)
+  const xhr = new top.window.XMLHttpRequest()
+  xhr.open('GET', `${productConfigPath}?scene_identity=shop_product_list_index_with_ad`)
+  xhr.send()
+
+  const events = () => uploads.flatMap(batch => batch.events ?? [])
+  await until(() => events().length >= 3)
+  assert.deepEqual(events().map(event => event.path).sort(), [productPath, dataRangePath, productConfigPath].sort())
+  assert.ok(uploads.every(batch => batch.shop.id === firstShop.id))
+  const product = events().find(event => event.path === productPath)
+  assert.deepEqual(product.query, query)
+  assert.deepEqual(product.data, { data: [row], page_result: { total: 12 } })
+  assert.deepEqual(events().find(event => event.path === dataRangePath).query, { data_type: 'shop_product_list', path: productPage })
+  assert.equal(events().find(event => event.path === productConfigPath).transport, 'xhr')
+  assert.doesNotMatch(JSON.stringify(uploads), /fixture-secret|fixture-private-search/)
+
+  await child.window.fetch(`https://example.org${request}`)
+  await child.window.fetch(request, { method: 'POST' })
+  await top.window.fetch(`${dataRangePath}?data_type=another_list`)
+  await top.window.fetch(`${productConfigPath}?scene_identity=another_scene`)
+  top.window.location.pathname = '/shop/commodity/other'
+  await child.window.fetch(request)
+  await wait(15)
+  assert.equal(events().length, 3)
 })
 
 test('never archives a late store response under the next shop identity', async () => {

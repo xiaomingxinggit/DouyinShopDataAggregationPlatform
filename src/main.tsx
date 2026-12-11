@@ -24,6 +24,7 @@ const tabs = [
 ] as const
 type Tab = typeof tabs[number]
 type CursorTrail = (string | null)[]
+type ArchiveKind = '' | 'overview' | 'products'
 
 function MetricList({ values, fields, compact = false }: {
   values: Record<string, unknown>; fields: readonly MetricField[]; compact?: boolean
@@ -103,6 +104,7 @@ function Dashboard() {
   const [shops, setShops] = useState<Shop[]>([])
   const [connected, setConnected] = useState<boolean | null>(null)
   const [archiveTrail, setArchiveTrail] = useState<CursorTrail>([null])
+  const [archiveKind, setArchiveKind] = useState<ArchiveKind>('')
   const [result, setResult] = useState<PageResult>()
   const [loading, setLoading] = useState(true)
   const [dirty, setDirty] = useState(false)
@@ -115,7 +117,8 @@ function Dashboard() {
 
   const isArchive = active.id === 'records'
   const before = isArchive ? archiveTrail.at(-1) : null
-  const pageKey = JSON.stringify([active.id, selected, before])
+  const kind = isArchive ? archiveKind : ''
+  const pageKey = JSON.stringify([active.id, selected, before, kind])
   const current = result?.key === pageKey ? result : undefined
   const data = current?.data
   const busy = loading || !current
@@ -142,6 +145,7 @@ function Dashboard() {
     const query = new URLSearchParams({ limit: isArchive ? '50' : '1' })
     if (selected) query.set('shopId', selected)
     if (before) query.set('before', before)
+    if (kind) query.set('kind', kind)
     setLoading(true)
     void fetch(`${active.path}?${query}`, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -156,7 +160,7 @@ function Dashboard() {
       if (!controller.signal.aborted) setLoading(false)
     })
     return () => controller.abort()
-  }, [active.path, before, isArchive, pageKey, requestVersion, selected])
+  }, [active.path, before, isArchive, kind, pageKey, requestVersion, selected])
 
   useEffect(() => {
     if (!dirty || busy || focused || inspected || (isArchive && archiveTrail.length > 1)) return
@@ -200,15 +204,28 @@ function Dashboard() {
           onKeyDown={event => moveTab(event, index)}>{tab.label}</button>)}
       </div>
       <div className="toolbar">
-        <div className="shop-filter">
-          <label htmlFor="shop-filter">店铺</label>
-          <select id="shop-filter" value={selected} onChange={event => {
-            setSelected(event.target.value)
-            setArchiveTrail([null])
-          }}>
-            <option value="">全部店铺</option>
-            {shops.map(shop => <option key={shop.id} value={shop.id}>{shop.name}</option>)}
-          </select>
+        <div className="toolbar-filters">
+          <div className="toolbar-filter">
+            <label htmlFor="shop-filter">店铺</label>
+            <select id="shop-filter" value={selected} onChange={event => {
+              setSelected(event.target.value)
+              setArchiveTrail([null])
+            }}>
+              <option value="">全部店铺</option>
+              {shops.map(shop => <option key={shop.id} value={shop.id}>{shop.name}</option>)}
+            </select>
+          </div>
+          {isArchive && <div className="toolbar-filter">
+            <label htmlFor="archive-kind">归档类型</label>
+            <select id="archive-kind" value={archiveKind} onChange={event => {
+              setArchiveKind(event.currentTarget.value as ArchiveKind)
+              setArchiveTrail([null])
+            }}>
+              <option value="">全部</option>
+              <option value="overview">经营概况</option>
+              <option value="products">商品列表</option>
+            </select>
+          </div>}
         </div>
         <p role="status">{connectionLabel}</p>
       </div>

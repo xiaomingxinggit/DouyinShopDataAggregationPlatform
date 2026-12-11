@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         抖音电商罗盘 单店监听
 // @namespace    douyin-shop-data-aggregation-platform
-// @version      0.6.2
-// @description  监听罗盘经营概况，支持三店切换及自动或手动同步。
+// @version      0.7.0
+// @description  监听罗盘经营概况和商品列表，支持三店切换及自动或手动同步。
 // @updateURL    https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
 // @downloadURL  https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
 // @match        https://compass.jinritemai.com/*
@@ -30,6 +30,12 @@
     const documentId = crypto.randomUUID();
     const worldTopic = 'compass-collector-world-' + documentId;
     const corePath = '/compass_api/shop/common/homepage/core_index_v3';
+    const productPage = '/shop/commodity/product-list';
+    const productRoutes = {
+        '/compass_api/shop/product/product/product_list': null,
+        '/compass_api/config_center/data_range_v2': ['data_type', 'shop_product_list'],
+        '/compass_api/config_center/shop/index_config': ['scene_identity', 'shop_product_list_index_with_ad'],
+    };
     const jobKey = 'compass-collector-shop-job';
     const scheduleKey = 'compass-collector-schedule';
     const positionKey = 'compass-collector-panel-position';
@@ -71,7 +77,7 @@
     const modal = '#ecom-login-account-modal';
     const shopRow = '[class*="roleItem__"]:not([class*="disabled__"])';
     const accountPath = '/ecomauth/loginv1/get_account_info';
-    const hooks = { compass, accountPath, corePath, maxResponse: maxBody - 16 * 1024 };
+    const hooks = { compass, accountPath, corePath, productPage, productRoutes, maxResponse: maxBody - 16 * 1024 };
 
     function scoped(target) {
         try {
@@ -120,7 +126,13 @@
         if (/^[1-9]\d{0,29}$/.test(id) && name && name.length <= 120 && !/[\x00-\x1F\x7F]/.test(name)) return { id, name };
     }
 
-    function filterQuery(params) {
+    function productEndpoint(path, getParam, routes) {
+        if (!Object.hasOwn(routes, path)) return false;
+        const rule = routes[path];
+        return !rule || getParam(rule[0]) === rule[1];
+    }
+
+    function filterQuery(params, productPagePath) {
         const keys = [...new Set(params.keys())].filter(key => /^[a-z_][a-z_\d.-]{0,63}$/i.test(key)
             && !/cookie|auth|password|credential|secret|session|token|signature|nonce|csrf|xsrf|captcha|bogus|verifyfp|fingerprint|^sign$/i.test(key));
         const query = {};
@@ -131,16 +143,40 @@
         }
         const activity = params.get('activity_id');
         if (/^\d{1,32}$/.test(activity ?? '')) query.activity_id = activity;
+        if (productPagePath) {
+            const code = /^\d{1,10}$/;
+            const flag = /^(?:true|false|0|1)$/;
+            const decimal = /^-?\d{1,24}(?:\.\d{1,12})?$/;
+            const categories = /^[\d,\[\]" ]{1,512}$/;
+            const productFilters = {
+                page_no: code, page_size: code, sale_type: code, product_tab: code, content_type: code,
+                sort_field: /^[a-z][a-z0-9_]{0,63}$/i, cate_ids: categories, cate_ids_original: categories,
+                is_asc: flag, is_activity: flag, only_abnormal: flag, only_drop_gmv: flag, only_drop_product_show: flag,
+                use_customize_gmv: flag, use_customize_product_show: flag, new_version: flag,
+                abnormal_threshold_gmv: decimal, abnormal_threshold_product_show: decimal,
+                data_type: /^shop_product_list$/, scene_identity: /^shop_product_list_index_with_ad$/,
+            };
+            for (const [key, pattern] of Object.entries(productFilters)) {
+                const value = params.get(key);
+                if (value && pattern.test(value)) query[key] = value;
+            }
+            const path = params.get('path');
+            if (path === productPagePath || path === productPagePath + '/') query.path = path;
+        }
         const id = params.get('shop_id');
         return { queryKeys: keys.slice(0, 50), query, shopId: /^[1-9]\d{0,29}$/.test(id ?? '') ? id : '' };
     }
 
-    function install(target, publish, active, snapshot, clean, parse, normalize, filters, options) {
+    function install(target, publish, active, snapshot, clean, parse, normalize, filters, matchProductEndpoint, options) {
         const wrapped = new WeakSet();
         const promises = new WeakSet();
         const responses = new WeakSet();
         const xhrState = new WeakMap();
         const encoder = new TextEncoder();
+
+        function onProductPage() {
+            return target.top.location.pathname.replace(/\/$/, '') === options.productPage;
+        }
 
         function requestFor(input, method) {
             try {
@@ -148,20 +184,23 @@
                 if (url.origin !== options.compass || String(method).toUpperCase() !== 'GET') return;
                 if (url.pathname === options.accountPath) return { url, kind: 'identity' };
                 if (url.pathname === options.corePath) return { url, kind: 'business' };
+                if (onProductPage() && matchProductEndpoint(url.pathname, key => url.searchParams.get(key), options.productRoutes)) {
+                    return { url, kind: 'product' };
+                }
             } catch {}
         }
 
         function report(request, started, data, transport, status) {
-            if (!active()) return;
+            if (!active() || (request.kind === 'product' && !onProductPage())) return;
             const ended = snapshot(target);
             const sameName = started.name && started.name === ended.name;
-            if (started.epoch !== ended.epoch && (request.kind !== 'business' || !sameName)) return;
-            if (request.kind === 'business' && started.name && ended.name && !sameName) return;
+            if (started.epoch !== ended.epoch && (request.kind === 'identity' || !sameName)) return;
+            if (request.kind !== 'identity' && started.name && ended.name && !sameName) return;
             if (request.kind === 'identity') {
                 const shop = normalize(data?.data);
                 if (shop && status >= 200 && status < 300) publish({ shop, started });
             } else {
-                const { query, queryKeys, shopId } = filters(request.url.searchParams);
+                const { query, queryKeys, shopId } = filters(request.url.searchParams, request.kind === 'product' && options.productPage);
                 publish({ started, ended, shopId, event: {
                     transport, method: 'GET', host: request.url.hostname,
                     path: request.url.pathname, status, query, queryKeys, data: clean(data),
@@ -170,7 +209,7 @@
         }
 
         function oversized(request, started) {
-            if (request.kind === 'business') publish({ oversized: true, started });
+            if (request.kind !== 'identity') publish({ oversized: true, started });
         }
 
         async function fetchJson(response, request, started) {
@@ -219,7 +258,7 @@
                     if (!active() || responses.has(response)) return;
                     responses.add(response);
                     const request = response.url ? requestFor(response.url, method) : initial;
-                    if (request?.kind !== initial.kind) return;
+                    if (request?.url.pathname !== initial.url.pathname) return;
                     const data = await fetchJson(response, request, started);
                     if (data !== undefined) report(request, started, data, 'fetch', response.status);
                 }).catch(() => {});
@@ -233,7 +272,7 @@
                 if (!request) return result;
                 const xhr = this;
                 const types = ['readystatechange', 'load', 'loadend'];
-                const state = { started: null, detach() {
+                const state = { kind: request.kind, started: null, detach() {
                     for (const type of types) xhr.removeEventListener(type, complete, true);
                     xhrState.delete(xhr);
                 } };
@@ -242,7 +281,7 @@
                     state.detach();
                     if (!active()) return;
                     const final = xhr.responseURL ? requestFor(xhr.responseURL, method) : request;
-                    if (final?.kind !== request.kind) return;
+                    if (final?.url.pathname !== request.url.pathname) return;
                     try {
                         const text = xhr.responseType === 'json' ? JSON.stringify(xhr.response) : xhr.responseText;
                         if (encoder.encode(text).length > options.maxResponse) return oversized(final, state.started);
@@ -255,7 +294,7 @@
             });
             wrap(prototype, 'send', native => function (...args) {
                 const state = xhrState.get(this);
-                if (state && active()) state.started ??= snapshot(target);
+                if (state && active() && (state.kind !== 'product' || onProductPage())) state.started ??= snapshot(target);
                 try { return native.apply(this, args); }
                 catch (error) { state?.detach(); throw error; }
             });
@@ -440,7 +479,8 @@
                     const cached = GM_getValue(key);
                     const owner = normalizeShop(cached?.shop);
                     const event = JSON.parse(cached?.json);
-                    if (!owner || event.id !== key.slice(cachePrefix.length) || event.path !== corePath
+                    if (!owner || event.id !== key.slice(cachePrefix.length)
+                        || (event.path !== corePath && !productEndpoint(event.path, field => event.query?.[field], productRoutes))
                         || event.method !== 'GET' || event.host !== new URL(compass).hostname) continue;
                     const bytes = encoder.encode(cached.json).length + 1;
                     if (bytes > maxBody - 4096) continue;
@@ -621,8 +661,9 @@
             dropped++;
             return;
         }
-        const period = parsePeriod(event.query);
-        const chosenPeriod = task?.period ?? (!selectingRange && independentRange ? resolvePeriod(independentRange) : undefined);
+        const overview = event.path === corePath;
+        const period = overview ? parsePeriod(event.query) : undefined;
+        const chosenPeriod = overview && (task?.period ?? (!selectingRange && independentRange ? resolvePeriod(independentRange) : undefined));
         if (chosenPeriod && periodKey(period) !== periodKey(chosenPeriod)) return;
         if (queuedBytes + bytes > maxPending) {
             dropped++;
@@ -635,7 +676,7 @@
         jobs.push({ shop: owner, json, bytes, key, saved });
         queuedBytes += bytes;
         const status = event.data?.st;
-        const metrics = event.data?.data?.module_data?.homepage_core_index?.compass_general_multi_index_card_value?.data?.[0];
+        const metrics = overview && event.data?.data?.module_data?.homepage_core_index?.compass_general_multi_index_card_value?.data?.[0];
         const allSales = !event.query?.operate_type || event.query.operate_type === '0';
         if (event.status >= 200 && event.status < 300 && metrics && (!task || allSales)
             && (status === undefined || status === 0 || status === '0')) {
@@ -669,7 +710,7 @@
         if (!scoped(page) || !currentEvidence(message?.started)) return;
         if (message.oversized) {
             dropped++;
-            notify('经营概况回包过大，无法缓存', 'error');
+            notify('采集回包过大，无法缓存', 'error');
         }
         const incoming = normalizeShop(message.shop);
         if (incoming) {
@@ -679,7 +720,9 @@
         const owner = currentShop();
         drainTentative(owner);
         const input = message.event;
-        if (enabled && input?.host === 'compass.jinritemai.com' && input.path === corePath && Object.hasOwn(input, 'data')
+        if (enabled && input?.host === 'compass.jinritemai.com' && Object.hasOwn(input, 'data')
+            && (input.path === corePath || (page.location.pathname.replace(/\/$/, '') === productPage
+                && productEndpoint(input.path, key => input.query?.[key], productRoutes)))
             && message.ended && ['fetch', 'xhr'].includes(input.transport) && input.method === 'GET'
             && Number.isInteger(input.status) && input.status >= 100 && input.status <= 599) {
             const event = { ...input, id: crypto.randomUUID(), recordedAt: new Date().toISOString(), data: cleanPayload(input.data) };
@@ -721,14 +764,14 @@
         script.textContent = '(() => { const node = document.currentScript; (' + install.toString()
             + ')(window, message => window.postMessage({topic:' + JSON.stringify(worldTopic) + ', message}, '
             + JSON.stringify(compass) + '), () => (' + scoped.toString() + ')(window), '
-            + [context, cleanPayload, parseJson, normalizeShop, filterQuery].map(fn => fn.toString()).join(', ')
+            + [context, cleanPayload, parseJson, normalizeShop, filterQuery, productEndpoint].map(fn => fn.toString()).join(', ')
             + ', ' + JSON.stringify(hooks) + '); node.dataset.captureReady = "1"; })();';
         try { parent.appendChild(script); return script.dataset.captureReady === '1'; }
         finally { script.remove(); }
     }
     let installed = false;
     try { installed = inject(); } catch {}
-    if (!installed) install(page, relay, () => scoped(page), context, cleanPayload, parseJson, normalizeShop, filterQuery, hooks);
+    if (!installed) install(page, relay, () => scoped(page), context, cleanPayload, parseJson, normalizeShop, filterQuery, productEndpoint, hooks);
     if (!top) return;
 
 
