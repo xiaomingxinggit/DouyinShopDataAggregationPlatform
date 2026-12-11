@@ -3,7 +3,8 @@ const { createServer } = require('node:http')
 const { isIP } = require('node:net')
 const path = require('node:path')
 const { CaptureStore, CORE_PATH, productCaptures } = require('../storage/store.js')
-const { formatCompassSummary, readCompassMetrics } = require('../notifications/compass-summary.js')
+const { formatCompassMessages, readCompassMetrics } = require('../notifications/compass-summary.js')
+const { parseCompassProductPage } = require('../../../shared/compass-product-data.mjs')
 
 const HOST = '127.0.0.1'
 const DEFAULT_PORT = 28889
@@ -217,17 +218,17 @@ function parseShops(payload) {
   return [...shops.values()]
 }
 
-function parseSummaryReferences(captures, message) {
+function parseSummaryReferences(captures, message, minimum = 3) {
   const invalid = () => new RequestError(400, message)
-  if (!Array.isArray(captures) || captures.length !== 3) throw invalid()
+  if (!Array.isArray(captures) || captures.length < minimum || captures.length > 3) throw invalid()
   const references = captures.map(entry => {
     const { shopId, eventId } = entry ?? {}
     if (typeof shopId !== 'string' || !shopIdPattern.test(shopId)
       || typeof eventId !== 'string' || !uuid.test(eventId)) throw invalid()
     return { shopId, eventId: eventId.toLowerCase() }
   })
-  if (new Set(references.map(ref => ref.shopId)).size !== 3
-    || new Set(references.map(ref => ref.eventId)).size !== 3) throw invalid()
+  if (new Set(references.map(ref => ref.shopId)).size !== references.length
+    || new Set(references.map(ref => ref.eventId)).size !== references.length) throw invalid()
   return references
 }
 
@@ -236,8 +237,8 @@ function parseSummary(payload, manual) {
   const message = '汇总需包含任务编号、采集周期和三个不同店铺的回包编号。'
   if (typeof id !== 'string' || !uuid.test(id) || !isText(range, 128)) throw new RequestError(400, message)
   const references = parseSummaryReferences(captures, message)
-  const productReferences = manual || products === undefined ? undefined : parseSummaryReferences(products,
-    '商品汇总需包含三个不同店铺的商品列表回包编号。')
+  const productReferences = products === undefined ? undefined : parseSummaryReferences(products,
+    manual ? '商品汇总的店铺或回包编号无效。' : '商品汇总需包含三个不同店铺的商品列表回包编号。', manual ? 0 : 3)
   const shops = new Set(references.map(ref => ref.shopId))
   if (productReferences?.some(ref => !shops.has(ref.shopId))) {
     throw new RequestError(422, '经营概况和商品列表的店铺不一致。')
@@ -253,17 +254,27 @@ function summaryRange(query) {
   return summaryRanges.get(query?.date_type) ?? '经营概况'
 }
 
-function summaryPreview(captures) {
-  if (!captures?.length) return null
-  const query = Object.fromEntries(summaryPeriodKeys.flatMap(key => {
-    const value = captures[0].event.query?.[key]
+function previewPeriod(query) {
+  return Object.fromEntries(summaryPeriodKeys.flatMap(key => {
+    const value = query?.[key]
     return value === undefined ? [] : [[key, value]]
   }))
+}
+
+function summaryPreview(captures, products) {
+  if (!captures?.length) return null
+  const query = previewPeriod(captures[0].event.query)
   return {
     range: summaryRange(query),
     query,
     captures: captures.map(({ shop, event }) => ({ shopId: shop.id, shopName: shop.name, eventId: event.id,
       recordedAt: event.recordedAt, metricCount: Object.keys(readCompassMetrics(event.data)).length })),
+    products: products.map(({ shop, event }) => {
+      const { rows, page } = parseCompassProductPage(event.data)
+      const number = page.number ?? Number(event.query?.page_no)
+      return { shopId: shop.id, eventId: event.id, recordedAt: event.recordedAt, query: previewPeriod(event.query),
+        pageNo: Number.isSafeInteger(number) && number > 0 ? number : undefined, productCount: rows.length }
+    }),
   }
 }
 
@@ -308,16 +319,18 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
     delivery = (async () => {
       while (!closing) {
         const now = Date.now()
-        const pending = store.nextSummary(now, now + summaryRetryMs)
+        const reservedUntil = now + summaryRetryMs
+        const pending = store.nextSummary(now, reservedUntil)
         if (!pending) return
+        const [message, ...remaining] = pending.messages
         try {
-          await sendSummary(pending.content)
+          await sendSummary(message)
         } catch (error) {
           console.warn(`钉钉汇总 ${pending.id} 发送失败，稍后重试。`, error.message)
           continue
         }
-        store.finishSummary(pending.id)
-        console.log(`钉钉已接受三店汇总 ${pending.id}。`)
+        if (remaining.length) store.saveRemainingSummary(pending.id, remaining, reservedUntil)
+        else if (store.finishSummary(pending.id, reservedUntil)) console.log(`钉钉已接受三店汇总 ${pending.id}。`)
       }
     })().catch(() => console.error('无法处理钉钉待发汇总。')).finally(() => { delivery = undefined })
   }
@@ -333,12 +346,16 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
     }
   }
 
+  function latestProducts(captures) {
+    return captures?.map(({ shop }) => store.latestProductCapture(shop.id)).filter(Boolean) ?? []
+  }
+
   function queueArchivedSummary({ id, range, references, productReferences }, manual) {
     const captures = references.map(ref => store.summaryCapture(ref.shopId, ref.eventId))
     if (captures.some(capture => !capture)) throw new RequestError(409, '三家店铺的经营概况尚未全部归档。')
-    if (productReferences?.some(ref => !store.hasProductListCapture(ref.shopId, ref.eventId))) {
-      throw new RequestError(409, '三家店铺的商品列表尚未全部归档。')
-    }
+    const products = productReferences?.map(ref => store.productCapture(ref.shopId, ref.eventId))
+      ?? (manual ? latestProducts(captures) : undefined)
+    if (products?.some(product => !product)) throw new RequestError(409, '选定的商品列表尚未全部归档。')
     if (captures.some(({ event }) => !Object.keys(readCompassMetrics(event.data)).length)) {
       throw new RequestError(422, '至少一家店铺未返回经营指标。')
     }
@@ -346,15 +363,16 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
       throw new RequestError(422, '三家店铺的采集周期或售卖类型不一致。')
     }
     const archives = references.map(({ shopId, eventId }) => `${shopId}:${eventId}`).sort().join(',')
-    const captureKey = manual ? `manual:${id}:${archives}` : archives
-    let content
+    const productArchives = productReferences?.map(({ shopId, eventId }) => `${shopId}:${eventId}`).sort().join(',')
+    const captureKey = manual ? `manual:${id}:${archives}${productArchives === undefined ? '' : `|${productArchives}`}` : archives
+    let messages
     try {
-      content = formatCompassSummary(manual ? summaryRange(captures[0].event.query) : range, captures)
+      messages = formatCompassMessages(manual ? summaryRange(captures[0].event.query) : range, captures, products)
     } catch (error) {
       if (error instanceof RangeError) throw new RequestError(422, error.message)
       throw error
     }
-    if (!store.queueSummary(id, captureKey, content)) throw new RequestError(422, '任务编号已用于另一份汇总。')
+    if (!store.queueSummary(id, captureKey, messages)) throw new RequestError(422, '任务编号已用于另一份汇总。')
     return manual ? store.summaryState(id, 'manual:') : 'ok'
   }
 
@@ -390,7 +408,8 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
         if (manual && req.method === 'GET') {
           const id = url.searchParams.get('id')
           if (id === null) {
-            writeJson(res, 200, { configured: Boolean(sendSummary), preview: summaryPreview(store.latestSummaryCaptures()) })
+            const captures = store.latestSummaryCaptures()
+            writeJson(res, 200, { configured: Boolean(sendSummary), preview: summaryPreview(captures, latestProducts(captures)) })
           } else {
             if (!uuid.test(id)) throw new RequestError(400, '任务编号无效。')
             const status = store.summaryState(id.toLowerCase(), 'manual:')

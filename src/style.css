@@ -51,6 +51,7 @@ dialog h2 { font-size: 1rem; overflow-wrap: anywhere; }
 .manual-push-shops { margin: 0; padding: 0; list-style: none; }
 .manual-push-shops li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .2rem .65rem; padding: .55rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .manual-push-shops .muted { font-size: .875rem; }
+.manual-push-shop-meta { display: grid; gap: .15rem; min-width: 0; }
 .manual-push footer { border-top: 1px solid var(--line); padding-top: .8rem; }
 .manual-push footer .action { margin-inline-start: auto; }
 pre { max-height: 65vh; overflow: auto; padding: .75rem; background: var(--page); }

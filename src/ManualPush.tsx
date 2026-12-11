@@ -6,6 +6,7 @@ type Preview = {
   range: string
   query?: CaptureQuery
   captures: { shopId: string; eventId: string; shopName: string; recordedAt: string; metricCount: number }[]
+  products?: { shopId: string; eventId: string; recordedAt: string; query?: CaptureQuery; pageNo?: number; productCount: number }[]
 }
 type PreviewResponse = { configured: boolean; preview: Preview | null }
 type Delivery = { state: 'idle' | 'posting' | 'queued' | 'sent' | 'uncertain' | 'rejected'; message?: string }
@@ -22,6 +23,7 @@ export function ManualPush() {
   const [previewError, setPreviewError] = useState(false)
   const [delivery, setDelivery] = useState<Delivery>({ state: 'idle' })
   const preview = result?.preview
+  const productsByShop = new Map(preview?.products?.map(product => [product.shopId, product]))
 
   function loadPreview() {
     previewRequest.current?.abort()
@@ -60,10 +62,11 @@ export function ManualPush() {
     setDelivery({ state: 'posting' })
     try {
       const captures = preview.captures.map(({ shopId, eventId }) => ({ shopId, eventId }))
+      const products = preview.products?.map(({ shopId, eventId }) => ({ shopId, eventId }))
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Compass-Dashboard': '1' },
-        body: JSON.stringify({ id, range: preview.range, captures }),
+        body: JSON.stringify({ id, range: preview.range, captures, products }),
         signal: AbortSignal.timeout(12_000),
       })
       const payload = await response.json() as { status?: Delivery['state']; error?: string }
@@ -125,10 +128,22 @@ export function ManualPush() {
       {preview && <>
         <p className="manual-push-range">{dateRange(preview.query) || preview.range}</p>
         <ul className="manual-push-shops" aria-label="本次推送的店铺">
-          {preview.captures.map(capture => <li key={capture.shopId}>
-            <strong>{capture.shopName}</strong>
-            <span className="muted">{captureTime(capture.recordedAt)} · {capture.metricCount} 项指标</span>
-          </li>)}
+          {preview.captures.map(capture => {
+            const product = productsByShop.get(capture.shopId)
+            const productSummary = product ? [
+              `商品 ${product.productCount} 件`,
+              product.pageNo !== undefined ? `第 ${product.pageNo} 页` : '',
+              dateRange(product.query),
+              `采集于 ${captureTime(product.recordedAt)}`,
+            ].filter(Boolean).join(' · ') : '暂无商品归档'
+            return <li key={capture.shopId}>
+              <strong>{capture.shopName}</strong>
+              <div className="manual-push-shop-meta muted">
+                <span>经营概况 {capture.metricCount} 项指标 · 采集于 {captureTime(capture.recordedAt)}</span>
+                {preview.products !== undefined && <span>{productSummary}</span>}
+              </div>
+            </li>
+          })}
         </ul>
       </>}
       <footer>

@@ -1,4 +1,5 @@
 const metricGroups = require('../../../shared/compass-metric-groups.json')
+const { parseCompassProductPage, productHeadlineMetrics } = require('../../../shared/compass-product-data.mjs')
 
 const textBudget = 3950
 const groups = Object.entries(metricGroups).map(([group, fields]) => [group, Object.entries(fields)])
@@ -30,6 +31,11 @@ function readCompassMetrics(payload) {
 
 function inline(text) {
   return text.replace(/\s+/g, ' ').trim()
+}
+
+function boundedInline(text, limit) {
+  const value = inline(text.toWellFormed().replace(/[\u0000-\u001f\u007f]/g, ' '))
+  return value.length > limit ? value.slice(0, limit - 1).replace(/[\ud800-\udbff]$/, '') + '…' : value
 }
 
 function measurementText(measurement, difference = false) {
@@ -72,10 +78,14 @@ function formatShop({ shop, event }, withComparison) {
   return lines.join('\n')
 }
 
+function capturePeriod(query) {
+  const date = value => typeof value === 'string'
+    ? value.replace(/^(\d{4})[/-](\d{2})[/-](\d{2})(?:[ T]00:00:00)?$/, '$1-$2-$3') : ''
+  return [...new Set([date(query?.begin_date), date(query?.end_date)].filter(Boolean))].join(' 至 ')
+}
+
 function formatCompassSummary(range, captures) {
-  const date = value => value?.replace(/^(\d{4})[/-](\d{2})[/-](\d{2})(?:[ T]00:00:00)?$/, '$1-$2-$3')
-  const query = captures[0]?.event.query
-  const period = [...new Set([date(query?.begin_date), date(query?.end_date)].filter(Boolean))].join(' 至 ')
+  const period = capturePeriod(captures[0]?.event.query)
   function render(withComparison) {
     const note = withComparison ? '数值后的括号为较上期变化，— 为罗盘未提供数值' : '本期指标，— 为罗盘未提供数值'
     const heading = ['罗盘经营数据汇总', [range, period].filter(Boolean).join(' · '), note].filter(Boolean).join('\n')
@@ -89,4 +99,59 @@ function formatCompassSummary(range, captures) {
   return compact
 }
 
-module.exports = { formatCompassSummary, readCompassMetrics }
+function productLine({ id, name, metrics }, index) {
+  const title = `${index + 1}. ${boundedInline(name, 160) || '未返回商品名称'}`
+  const identity = id ? `ID ${boundedInline(id, 128)}` : ''
+  const items = productHeadlineMetrics.flatMap(({ key, label }) => {
+    const value = measurementText(metrics.find(metric => metric.key === key)?.measurement)
+    return value ? [`${label} ${boundedInline(value, 80)}`] : []
+  })
+  return [title, identity, ...items].filter(Boolean).join(' · ')
+}
+
+function productSection(shop, event) {
+  const title = `【${boundedInline(shop.name, 128)} · 商品列表】`
+  if (!event) return { heading: title, lines: ['暂无商品列表归档'] }
+
+  const { rows, page } = parseCompassProductPage(event.data)
+  const date = Date.parse(event.recordedAt)
+  const pageNumber = page.number ?? (/^[1-9]\d{0,9}$/.test(event.query?.page_no ?? '') ? event.query.page_no : undefined)
+  const detail = [boundedInline(capturePeriod(event.query), 80), Number.isFinite(date) && `采集于 ${captureTime.format(date)}`,
+    pageNumber !== undefined && `第 ${pageNumber} 页`, `本页 ${rows.length} 件`, page.total !== undefined && `罗盘返回共 ${page.total} 件`]
+    .filter(Boolean).join(' · ')
+  return { heading: `${title}\n${detail}`, lines: rows.length ? rows.map(productLine) : ['本页没有商品'] }
+}
+
+function packProductDetails(sections) {
+  const title = '罗盘商品明细'
+  const messages = []
+  let message = title
+  for (const { heading, lines } of sections) {
+    let prefix = '\n\n' + heading
+    for (const line of lines) {
+      if (message.length + prefix.length + line.length + 1 > textBudget) {
+        messages.push(message)
+        message = title
+        prefix = '\n\n' + heading
+      }
+      message += `${prefix}\n${line}`
+      prefix = ''
+    }
+  }
+  if (message !== title) messages.push(message)
+  return messages
+}
+
+function formatCompassMessages(range, captures, products) {
+  const summary = formatCompassSummary(range, captures)
+  if (products === undefined) return [summary]
+
+  const byShop = new Map(products.map(({ shop, event }) => [shop.id, event]))
+  const details = packProductDetails(captures.map(({ shop }) => productSection(shop, byShop.get(shop.id))))
+  if (details.length === 1 && summary.length + details[0].length + 2 <= textBudget) {
+    return [`${summary}\n\n${details[0]}`]
+  }
+  return [summary, ...details]
+}
+
+module.exports = { formatCompassSummary, formatCompassMessages, readCompassMetrics }

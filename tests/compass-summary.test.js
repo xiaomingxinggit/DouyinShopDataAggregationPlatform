@@ -4,7 +4,9 @@ const { EventEmitter, once } = require('node:events')
 const { mkdtemp, rm, rmdir } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
+const { DatabaseSync } = require('node:sqlite')
 const { test } = require('node:test')
+const { setTimeout: wait } = require('node:timers/promises')
 const { createCollectorServer } = require('../backend/src/collector/server')
 
 const shops = [
@@ -32,6 +34,26 @@ function capture(orderCount, recordedAt = '2026-12-11T08:00:00.000Z') {
     data: { st: 0, data: { module_data: {
       homepage_core_index: { compass_general_multi_index_card_value: { data: [metrics] } },
     } } },
+  }
+}
+
+function productRow(name, id = '1234567890123456789') {
+  return { cell_info: {
+    product_info: {
+      product_id_value: { value: { value: id } },
+      product_name_value: { value: { value_str: name } },
+    },
+    pay_cnt: { index_values: { value: { value: 0, unit: 5 } } },
+    pay_amt: { pay_amt_index_values: { index_values: { value: { value: 12345, unit: 3 } } } },
+  } }
+}
+
+function productCapture(rows, recordedAt) {
+  return {
+    ...capture(0, recordedAt),
+    path: '/compass_api/shop/product/product/product_list',
+    query: { date_type: '2', begin_date: '2026/12/09 00:00:00', end_date: '2026/12/09 00:00:00', page_no: '1' },
+    data: { st: '0', data: rows, page_result: { page_no: 1, total: rows.length } },
   }
 }
 
@@ -147,12 +169,7 @@ test('requires an archived product list for every shop when the automatic summar
   })
   try {
     const coreEvents = shops.map((_, index) => capture(index))
-    const productEvents = shops.map((_, index) => ({
-      ...capture(index),
-      path: '/compass_api/shop/product/product/product_list',
-      query: { page_no: '1' },
-      data: { st: '0', data: [], page_result: { total: 0 } },
-    }))
+    const productEvents = [productCapture([productRow('本轮甲店商品')]), productCapture([]), productCapture([])]
     const job = {
       id: randomUUID(), range: '近7天',
       captures: shops.map((shop, index) => ({ shopId: shop.id, eventId: coreEvents[index].id })),
@@ -184,6 +201,8 @@ test('requires an archived product list for every shop when the automatic summar
     assert.deepEqual(messages, [])
 
     assert.equal(await post(collector, 'events', { shop: shops[2], events: [product] }), 200)
+    const newer = productCapture([productRow('后来的商品页')], '2026-12-11T09:00:00.000Z')
+    assert.equal(await post(collector, 'events', { shop: shops[0], events: [newer] }), 200)
     assert.equal(await post(collector, 'summary', { ...job, products: [
       { ...first, eventId: second.eventId }, { ...second, eventId: first.eventId }, third,
     ] }), 409)
@@ -193,6 +212,10 @@ test('requires an archived product list for every shop when the automatic summar
     ])
     assert.equal(await post(collector, 'summary', job), 200)
     assert.equal(messages.length, 1)
+    assert.match(messages[0], /本轮甲店商品/)
+    assert.match(messages[0], /1234567890123456789/)
+    assert.match(messages[0], /123\.45/)
+    assert.doesNotMatch(messages[0], /后来的商品页/)
   } finally {
     await collector.close()
   }
@@ -224,7 +247,8 @@ test('previews a complete archive and sends a manual copy once per request', asy
     assert.deepEqual(await incomplete.json(), { configured: true, preview: null })
 
     const latest = capture(77, '2026-12-11T09:00:00.000Z')
-    assert.equal(await post(collector, 'events', { shop: shops[0], events: [latest] }), 200)
+    const previewProduct = productCapture([productRow('手动预览里的商品')])
+    assert.equal(await post(collector, 'events', { shop: shops[0], events: [latest, previewProduct] }), 200)
     assert.equal(await post(collector, 'events', { shop: shops[2], events: [events[2]] }), 200)
     const previewResponse = await manualRequest(collector)
     assert.equal(previewResponse.status, 200)
@@ -238,11 +262,14 @@ test('previews a complete archive and sends a manual copy once per request', asy
         const event = index === 0 ? latest : events[index]
         return { shopId: shop.id, shopName: shop.name, eventId: event.id, recordedAt: event.recordedAt, metricCount: 4 }
       }))
+    assert.deepEqual(preview.products.map(({ shopId, eventId, productCount, pageNo }) => ({ shopId, eventId, productCount, pageNo })),
+      [{ shopId: shops[0].id, eventId: previewProduct.id, productCount: 1, pageNo: 1 }])
     assert.equal(messages.length, 0)
 
     const job = {
       id: randomUUID(), range: preview.range,
       captures: preview.captures.map(({ shopId, eventId }) => ({ shopId, eventId })),
+      products: preview.products.map(({ shopId, eventId }) => ({ shopId, eventId })),
     }
     assert.equal((await manualRequest(collector, { id: job.id })).status, 404)
     assert.equal((await manualRequest(collector, { payload: job, authorize: false })).status, 403)
@@ -252,9 +279,12 @@ test('previews a complete archive and sends a manual copy once per request', asy
     }
     assert.equal(messages.length, 0)
 
+    const newerProduct = productCapture([productRow('预览之后的商品')], '2026-12-11T11:00:00.000Z')
+    assert.equal(await post(collector, 'events', { shop: shops[0], events: [newerProduct] }), 200)
+
     await Promise.all([
       once(delivery, 'sending', { signal: AbortSignal.timeout(3000) }),
-      post(collector, 'summary', { ...job, id: randomUUID() }).then(status => assert.equal(status, 200)),
+      post(collector, 'summary', { id: randomUUID(), range: job.range, captures: job.captures }).then(status => assert.equal(status, 200)),
     ])
     const [, first, retry] = await Promise.all([
       once(delivery, 'sending', { signal: AbortSignal.timeout(3000) }),
@@ -268,6 +298,8 @@ test('previews a complete archive and sends a manual copy once per request', asy
     assert.equal(messages.length, 2)
     assert.match(messages[1], /成交订单数[^\n\d]*77/)
     assert.doesNotMatch(messages[1], /成交订单数[^\n\d]*90/)
+    assert.match(messages[1], /手动预览里的商品/)
+    assert.doesNotMatch(messages[1], /预览之后的商品/)
 
     manualSend.resolve()
     await collector.close()
@@ -280,6 +312,67 @@ test('previews a complete archive and sends a manual copy once per request', asy
     assert.equal(messages.length, 2)
   } finally {
     manualSend.resolve()
+    await collector?.close()
+    for (const suffix of ['', '-shm', '-wal']) await rm(databasePath + suffix, { force: true })
+    await rmdir(directory)
+  }
+})
+
+test('resumes a split product report after a failed part without repeating acknowledged messages', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'compass-product-delivery-'))
+  const databasePath = join(directory, 'compass.sqlite')
+  const failed = Promise.withResolvers()
+  const attempts = []
+  let collector
+  try {
+    collector = await listen(databasePath, async content => {
+      attempts.push(content)
+      if (attempts.length === 2) {
+        failed.resolve()
+        throw new Error('stub transient failure')
+      }
+    })
+    const job = { id: randomUUID(), range: '近7天', captures: [], products: [] }
+    const productIds = []
+    for (const [index, shop] of shops.entries()) {
+      const core = capture(index)
+      const rows = Array.from({ length: 24 }, (_, item) => {
+        const id = `${shop.id}${String(item + 1).padStart(14, '0')}`
+        productIds.push(id)
+        return productRow(`商品 ${index + 1}-${item + 1} ${'型号规格'.repeat(26)}`, id)
+      })
+      const products = productCapture(rows)
+      assert.equal(await post(collector, 'events', { shop, events: [core, products] }), 200)
+      job.captures.push({ shopId: shop.id, eventId: core.id })
+      job.products.push({ shopId: shop.id, eventId: products.id })
+    }
+    const first = await manualRequest(collector, { payload: job })
+    assert.equal(first.status, 200)
+    await Promise.race([failed.promise, wait(3000, undefined, { ref: false }).then(() => assert.fail('Split report did not reach the second part'))])
+    assert.deepEqual(await (await manualRequest(collector, { id: job.id })).json(), { status: 'queued' })
+    await collector.close()
+
+    // Make the reserved failed part eligible immediately in this isolated database.
+    const database = new DatabaseSync(databasePath)
+    try {
+      database.prepare('UPDATE capture_summaries SET available_at = 0 WHERE id = ?').run(job.id)
+    } finally {
+      database.close()
+    }
+    const resumed = []
+    collector = await listen(databasePath, async content => { resumed.push(content) })
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const response = await manualRequest(collector, { id: job.id })
+      if ((await response.json()).status === 'sent') break
+      await wait(10)
+    }
+    assert.deepEqual(await (await manualRequest(collector, { id: job.id })).json(), { status: 'sent' })
+    assert.equal(resumed[0], attempts[1])
+    assert.ok(resumed.every(message => message !== attempts[0]))
+    assert.ok([attempts[0], ...resumed].every(message => message.length <= 3950))
+    const delivered = [attempts[0], ...resumed].join('\n')
+    for (const id of productIds) assert.equal(delivered.split(id).length, 2)
+  } finally {
     await collector?.close()
     for (const suffix of ['', '-shm', '-wal']) await rm(databasePath + suffix, { force: true })
     await rmdir(directory)

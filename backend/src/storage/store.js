@@ -28,6 +28,23 @@ const successfulProductRows = `${getBusinessRows} AND ${successfulResponse}
   AND json_extract(event_json, '$.path') = '${PRODUCT_LIST_PATH}'
   AND json_type(event_json, '$.data.data') = 'array'
   AND json_type(event_json, '$.data.page_result') = 'object'`
+const productCaptureQuery = `SELECT s.name, e.event_json FROM capture_events AS e
+  JOIN capture_shops AS s ON s.id = e.shop_id
+  WHERE e.shop_id = ? AND ${successfulProductRows}`
+const summaryPartsPrefix = 'multipart:'
+
+function validateSummaryMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length || messages.some(message => typeof message !== 'string' || !message.trim())) {
+    throw new TypeError('钉钉待发汇总需包含有效的文本消息。')
+  }
+  return messages
+}
+
+function encodeSummaryMessages(messages) {
+  const parts = validateSummaryMessages(Array.isArray(messages) ? messages : [messages])
+  if (parts.length === 1 && !parts[0].startsWith(summaryPartsPrefix)) return parts[0]
+  return summaryPartsPrefix + JSON.stringify(parts)
+}
 
 const eventsSchema = `
   CREATE TABLE capture_events (
@@ -89,9 +106,9 @@ class CaptureStore {
         JOIN capture_shops AS s ON s.id = e.shop_id
         WHERE e.shop_id = ? AND e.id = ? AND ${successfulCoreRows}
       `)
-      this.readProductListCapture = this.database.prepare(`
-        SELECT 1 FROM capture_events
-        WHERE shop_id = ? AND id = ? AND ${successfulProductRows}
+      this.readProductListCapture = this.database.prepare(`${productCaptureQuery} AND e.id = ?`)
+      this.readLatestProductCapture = this.database.prepare(`${productCaptureQuery}
+        ORDER BY json_extract(e.event_json, '$.recordedAt') DESC, e.sequence DESC LIMIT 1
       `)
       this.readSummaryCandidates = this.database.prepare(`
         SELECT shop_id, id, json_extract(event_json, '$.recordedAt') AS recorded_at,
@@ -130,7 +147,12 @@ class CaptureStore {
         ) RETURNING id, content
       `)
       this.markSummarySent = this.database.prepare(`
-        UPDATE capture_summaries SET sent_at = ?, content = '' WHERE id = ?
+        UPDATE capture_summaries SET sent_at = ?, content = ''
+        WHERE id = ? AND sent_at IS NULL AND (? IS NULL OR available_at = ?)
+      `)
+      this.updateSummaryRemaining = this.database.prepare(`
+        UPDATE capture_summaries SET content = ?, available_at = 0
+        WHERE id = ? AND sent_at IS NULL AND (? IS NULL OR available_at = ?)
       `)
     } catch (error) {
       this.database.close()
@@ -252,8 +274,14 @@ class CaptureStore {
     if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
   }
 
-  hasProductListCapture(shopId, eventId) {
-    return Boolean(this.readProductListCapture.get(shopId, eventId))
+  productCapture(shopId, eventId) {
+    const row = this.readProductListCapture.get(shopId, eventId)
+    if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
+  }
+
+  latestProductCapture(shopId) {
+    const row = this.readLatestProductCapture.get(shopId)
+    if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
   }
 
   latestSummaryCaptures() {
@@ -279,18 +307,27 @@ class CaptureStore {
     if (row?.capture_key.startsWith(prefix)) return row.sent_at === null ? 'queued' : 'sent'
   }
 
-  queueSummary(id, captureKey, content) {
-    this.insertSummary.run(id, captureKey, content, Date.now())
+  queueSummary(id, captureKey, messages) {
+    this.insertSummary.run(id, captureKey, encodeSummaryMessages(messages), Date.now())
     const saved = this.readSummaryKey.get(id)
     return !saved || saved.capture_key === captureKey
   }
 
   nextSummary(now, reservedUntil) {
-    return this.claimSummary.get(reservedUntil, now)
+    const pending = this.claimSummary.get(reservedUntil, now)
+    if (!pending) return undefined
+    // Reports queued before multipart support contain the original text directly.
+    const messages = pending.content.startsWith(summaryPartsPrefix)
+      ? JSON.parse(pending.content.slice(summaryPartsPrefix.length)) : [pending.content]
+    return { id: pending.id, messages: validateSummaryMessages(messages) }
   }
 
-  finishSummary(id) {
-    this.markSummarySent.run(Date.now(), id)
+  saveRemainingSummary(id, messages, reservedUntil = null) {
+    this.updateSummaryRemaining.run(encodeSummaryMessages(messages), id, reservedUntil, reservedUntil)
+  }
+
+  finishSummary(id, reservedUntil = null) {
+    return this.markSummarySent.run(Date.now(), id, reservedUntil, reservedUntil).changes > 0
   }
 
   list(limit, before, shopId, kind) {
