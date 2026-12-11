@@ -294,6 +294,126 @@ test('submits a resumed three-shop summary only after the selected captures are 
   assert.deepEqual(uploads.slice(4), [{ endpoint: 'summary', body: cachedSummary }])
 })
 
+test('completes overview and products for each shop before switching or submitting its summary', async t => {
+  const jobKey = 'compass-collector-shop-job'
+  const modeKey = 'compass-collector-sync-mode'
+  const runId = webcrypto.randomUUID()
+  const summaryKey = 'compass-collector-summary:' + runId
+  const shops = [firstShop, { id: '10002', name: '第二家测试店' }, { id: '10003', name: '第三家测试店' }]
+  const period = { date_type: '999', begin_date: '2026/01/01 00:00:00', end_date: '2026/01/03 00:00:00' }
+  const storage = new Map([[modeKey, 'manual']])
+  let now = Date.UTC(2026, 11, 11, 2)
+  const clock = class extends Date { static now() { return now } }
+  const session = new Map([[jobKey, JSON.stringify({
+    id: runId, range: 'custom', period, targets: shops, index: 0, phase: 'overview', navigation: 'previous-document',
+    expiresAt: now + 60_000, incomplete: [], captures: [], products: [],
+  })]])
+  const job = () => JSON.parse(session.get(jobKey))
+  const pages = []
+  t.after(() => { for (const { window } of pages) window.location.pathname = '/outside' })
+
+  function open(path, shop) {
+    const page = realm(path)
+    pages.push(page)
+    page.state.shop = shop
+    page.window.sessionStorage = {
+      getItem: key => session.get(key), setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key),
+    }
+    const modal = '#ecom-login-account-modal'
+    const { document, location } = page.window
+    const originalSelector = document.querySelector
+    const visible = () => [1]
+    document.querySelector = selector => selector === modal ? { getClientRects: visible } : originalSelector(selector)
+    document.querySelectorAll = selector => selector.startsWith(modal + ' ') ? shops.map(target => ({
+      getClientRects: visible,
+      querySelector: () => ({ textContent: target.name }),
+      click() { page.state.shop = target; void page.window.fetch(accountPath) },
+    })) : []
+    const destinations = []
+    location.assign = url => destinations.push(url)
+    location.reload = () => destinations.push(location.href)
+    install(page.window, () => assert.fail('Manual mode should cache each result'), storage, clock)
+    return { page, destinations }
+  }
+
+  function savedEvents(shopId, path) {
+    return [...storage.values()].filter(entry => entry?.shop?.id === shopId)
+      .map(entry => JSON.parse(entry.json)).filter(event => event.path === path)
+  }
+
+  for (const [index, shop] of shops.entries()) {
+    const overview = open('/shop', shop)
+    overview.page.state.nextMetric = Promise.resolve(jsonResponse({ data: { module_data: { homepage_core_index: {
+      compass_general_multi_index_card_value: { data: [{ pay_cnt: { value: index } }] },
+    } } } }))
+    await overview.page.window.fetch(accountPath)
+    await until(() => savedEvents(shop.id, metricPath).length === 1, 200)
+    now += 1600
+    await until(() => overview.destinations.length === 1, 200)
+    assert.deepEqual(overview.destinations, [origin + productPage])
+    assert.equal(job().index, index)
+    assert.equal(job().phase, 'products')
+    assert.equal(job().captures.length, index + 1)
+    assert.equal(job().products.length, index)
+
+    const products = open(productPage, shop)
+    const productRequest = `${productPath}?shop_id=${shop.id}&page_no=1`
+    await products.page.window.fetch(accountPath)
+    if (!index) {
+      products.page.state.nextMetric = Promise.resolve(jsonResponse({ data: { index_group_list: [] } }))
+      await products.page.window.fetch(`${productConfigPath}?scene_identity=shop_product_list_index_with_ad`)
+      products.page.state.nextMetric = Promise.resolve(jsonResponse({ st: 1, data: [], page_result: { total: 0 } }))
+      await products.page.window.fetch(productRequest)
+      await until(() => savedEvents(shop.id, productPath).length === 1)
+      products.page.state.nextMetric = Promise.resolve(jsonResponse({ data: [], page_result: { total: 0 } }))
+      await products.page.window.fetch(`${productPath}?shop_id=${shops[1].id}&page_no=1`)
+      await wait(250)
+      assert.equal(job().index, 0)
+      assert.equal(job().products.length, 0)
+      assert.equal(savedEvents(shop.id, productPath).length, 1)
+      assert.deepEqual(products.destinations, [])
+    }
+
+    const rows = index === 1 ? [] : [{ product_name: '测试商品' }]
+    products.page.state.nextMetric = Promise.resolve(jsonResponse({ data: rows, page_result: { total: rows.length } }))
+    await products.page.window.fetch(productRequest)
+    if (index < shops.length - 1) {
+      await until(() => products.destinations.length === 1, 200)
+      assert.deepEqual(products.destinations, [origin + '/shop'])
+      assert.equal(products.page.state.shop.id, shops[index + 1].id)
+      assert.equal(job().index, index + 1)
+      assert.equal(job().products.length, index + 1)
+      assert.equal(storage.has(summaryKey), false)
+    } else {
+      await until(() => !session.has(jobKey) && storage.has(summaryKey), 200)
+    }
+  }
+
+  const report = JSON.parse(JSON.stringify(storage.get(summaryKey)))
+  assert.equal(report.id, runId)
+  assert.deepEqual(report.captures, shops.map(({ id }) => ({ shopId: id, eventId: savedEvents(id, metricPath)[0].id })))
+  assert.deepEqual(report.products, shops.map(({ id }) => ({ shopId: id, eventId: savedEvents(id, productPath).at(-1).id })))
+
+  storage.set(modeKey, 'auto')
+  const sync = realm(productPage)
+  pages.push(sync)
+  const summaries = []
+  let acknowledgeLastProduct
+  install(sync.window, request => {
+    const body = JSON.parse(request.data)
+    const acknowledge = () => request.onload({ status: 200, finalUrl: request.url, responseText: '{"status":"ok"}' })
+    if (request.url.endsWith('/summary')) summaries.push(body)
+    if (body.events?.some(event => event.id === report.products[2].eventId)) acknowledgeLastProduct = acknowledge
+    else queueMicrotask(acknowledge)
+  }, storage)
+  for (const tick of sync.timers) tick()
+  await until(() => acknowledgeLastProduct)
+  assert.deepEqual(summaries, [])
+  acknowledgeLastProduct()
+  await until(() => !storage.has(summaryKey))
+  assert.deepEqual(summaries, [report])
+})
+
 test('runs an overdue timed capture once after reload and leaves an active capture alone', async () => {
   const scheduleKey = 'compass-collector-schedule'
   const jobKey = 'compass-collector-shop-job'
@@ -305,8 +425,8 @@ test('runs an overdue timed capture once after reload and leaves an active captu
   const testShops = [firstShop.name, '测试乙店', '测试丙店']
   const modal = '#ecom-login-account-modal'
 
-  async function openOverview(session) {
-    const page = realm('/shop')
+  async function openShopPage(session, path = '/shop') {
+    const page = realm(path)
     const { document, location } = page.window
     const querySelector = document.querySelector
     const visible = () => [1]
@@ -318,6 +438,10 @@ test('runs an overdue timed capture once after reload and leaves an active captu
     }
     let reloads = 0
     location.reload = () => { reloads++ }
+    location.assign = url => {
+      assert.equal(url, origin + '/shop')
+      reloads++
+    }
     install(page.window, () => {}, new Map(), clock)
     await page.window.fetch(accountPath)
     await wait(10)
@@ -325,13 +449,13 @@ test('runs an overdue timed capture once after reload and leaves an active captu
   }
 
   const session = new Map([[scheduleKey, JSON.stringify({ minutes, nextAt })]])
-  const opening = await openOverview(session)
+  const opening = await openShopPage(session)
   opening.tick()
   await wait(10)
   assert.equal(session.has(jobKey), false)
   assert.equal(JSON.parse(session.get(scheduleKey)).nextAt, nextAt)
 
-  const reloaded = await openOverview(session)
+  const reloaded = await openShopPage(session)
   now = nextAt + 3 * interval + 10
   await until(() => {
     reloaded.tick()
@@ -350,10 +474,18 @@ test('runs an overdue timed capture once after reload and leaves an active captu
   assert.equal(JSON.parse(session.get(scheduleKey)).nextAt, nextDeadline)
 
   const disabled = new Map([[scheduleKey, JSON.stringify({ minutes, nextAt: null })]])
-  const inactive = await openOverview(disabled)
+  const inactive = await openShopPage(disabled)
   inactive.tick()
   await wait(10)
   assert.equal(inactive.reloads(), 0)
   assert.equal(disabled.has(jobKey), false)
   assert.equal(JSON.parse(disabled.get(scheduleKey)).nextAt, null)
+
+  const finished = new Map([[scheduleKey, JSON.stringify({ minutes, nextAt: now - 1 })]])
+  const lastProductPage = await openShopPage(finished, productPage)
+  lastProductPage.tick()
+  await until(() => lastProductPage.reloads() === 1)
+  assert.equal(JSON.parse(finished.get(jobKey)).phase, 'overview')
+  assert.deepEqual(JSON.parse(finished.get(jobKey)).products, [])
+  assert.equal(JSON.parse(finished.get(scheduleKey)).nextAt, now + interval)
 })

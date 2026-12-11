@@ -138,6 +138,66 @@ test('queues one DingTalk summary for the exact three archived shop captures', a
   }
 })
 
+test('requires an archived product list for every shop when the automatic summary supplies product references', async () => {
+  const messages = []
+  const delivery = new EventEmitter()
+  const collector = await listen(':memory:', async content => {
+    messages.push(content)
+    delivery.emit('sent')
+  })
+  try {
+    const coreEvents = shops.map((_, index) => capture(index))
+    const productEvents = shops.map((_, index) => ({
+      ...capture(index),
+      path: '/compass_api/shop/product/product/product_list',
+      query: { page_no: '1' },
+      data: { st: '0', data: [], page_result: { total: 0 } },
+    }))
+    const job = {
+      id: randomUUID(), range: '近7天',
+      captures: shops.map((shop, index) => ({ shopId: shop.id, eventId: coreEvents[index].id })),
+      products: shops.map((shop, index) => ({ shopId: shop.id, eventId: productEvents[index].id })),
+    }
+    for (const [index, shop] of shops.entries()) {
+      const events = index < 2 ? [coreEvents[index], productEvents[index]] : [coreEvents[index]]
+      assert.equal(await post(collector, 'events', { shop, events }), 200)
+    }
+
+    const [first, second, third] = job.products
+    assert.equal(await post(collector, 'summary', { ...job, products: [first, second] }), 400)
+    assert.equal(await post(collector, 'summary', { ...job, products: [first, second, { ...third, shopId: '10004' }] }), 422)
+    assert.equal(await post(collector, 'summary', job), 409)
+
+    const product = productEvents[2]
+    const wrongEvidence = [
+      { ...product, status: 500 },
+      { ...product, data: { ...product.data, st: 1 } },
+      { ...product, data: { ...product.data, data: {} } },
+      { ...product, data: { ...product.data, page_result: [] } },
+      { ...product, path: '/compass_api/config_center/shop/index_config',
+        query: { scene_identity: 'shop_product_list_index_with_ad' } },
+    ].map(event => ({ ...event, id: randomUUID() }))
+    assert.equal(await post(collector, 'events', { shop: shops[2], events: wrongEvidence }), 200)
+    for (const event of wrongEvidence) {
+      assert.equal(await post(collector, 'summary', { ...job, products: [first, second, { ...third, eventId: event.id }] }), 409)
+    }
+    assert.deepEqual(messages, [])
+
+    assert.equal(await post(collector, 'events', { shop: shops[2], events: [product] }), 200)
+    assert.equal(await post(collector, 'summary', { ...job, products: [
+      { ...first, eventId: second.eventId }, { ...second, eventId: first.eventId }, third,
+    ] }), 409)
+    await Promise.all([
+      once(delivery, 'sent', { signal: AbortSignal.timeout(3000) }),
+      post(collector, 'summary', job).then(status => assert.equal(status, 200)),
+    ])
+    assert.equal(await post(collector, 'summary', job), 200)
+    assert.equal(messages.length, 1)
+  } finally {
+    await collector.close()
+  }
+})
+
 test('previews a complete archive and sends a manual copy once per request', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'compass-manual-summary-'))
   const databasePath = join(directory, 'compass.sqlite')

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音电商罗盘 单店监听
 // @namespace    douyin-shop-data-aggregation-platform
-// @version      0.7.0
+// @version      0.8.0
 // @description  监听罗盘经营概况和商品列表，支持三店切换及自动或手动同步。
 // @updateURL    https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
 // @downloadURL  https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
@@ -31,8 +31,9 @@
     const worldTopic = 'compass-collector-world-' + documentId;
     const corePath = '/compass_api/shop/common/homepage/core_index_v3';
     const productPage = '/shop/commodity/product-list';
+    const productListPath = '/compass_api/shop/product/product/product_list';
     const productRoutes = {
-        '/compass_api/shop/product/product/product_list': null,
+        [productListPath]: null,
         '/compass_api/config_center/data_range_v2': ['data_type', 'shop_product_list'],
         '/compass_api/config_center/shop/index_config': ['scene_identity', 'shop_product_list_index_with_ad'],
     };
@@ -336,6 +337,7 @@
     let independentRange = '';
     let rangeChoice = 0;
     let task;
+    let productSnapshot;
     let schedule;
     let running = false;
     let cycle = 0;
@@ -404,6 +406,7 @@
         didSwitch = true;
         shop = undefined;
         identity = undefined;
+        productSnapshot = undefined;
         dropped += tentative.length;
         clearTentative();
         doc.documentElement?.setAttribute('data-compass-collection-epoch', crypto.randomUUID());
@@ -469,8 +472,8 @@
                 if (key.startsWith(summaryPrefix) && !summaries.has(key)) {
                     const report = preference(key, null);
                     if (report?.id === key.slice(summaryPrefix.length) && uuid.test(report.id)
-                        && typeof report.range === 'string' && Array.isArray(report.captures) && report.captures.length === 3
-                        && report.captures.every(capture => /^\d{1,32}$/.test(capture?.shopId) && uuid.test(capture?.eventId))) {
+                        && typeof report.range === 'string' && completeShopCaptures(report.captures)
+                        && (report.products === undefined || completeShopCaptures(report.products))) {
                         summaries.set(key, { report, saved: true, retryAt: 0 });
                     }
                 }
@@ -512,12 +515,20 @@
         catch { notify('已处理的回包未能从缓存移除，下次同步会按原编号去重', 'error'); }
     }
 
+    function completeShopCaptures(captures) {
+        return Array.isArray(captures) && captures.length === 3
+            && captures.every(capture => /^\d{1,32}$/.test(capture?.shopId) && uuid.test(capture?.eventId))
+            && new Set(captures.map(capture => capture.shopId)).size === 3;
+    }
+
     function queueSummary(job) {
-        if (!uuid.test(job.id) || job.captures?.length !== 3 || new Set(job.captures.map(capture => capture.shopId)).size !== 3) {
+        if (!uuid.test(job.id) || !completeShopCaptures(job.captures)
+            || (job.products !== undefined && !completeShopCaptures(job.products))) {
             notify('未能确认三家不同店铺的汇总回包，请重新采集', 'warning');
             return;
         }
         const report = { id: job.id, range: ranges[job.range], captures: job.captures };
+        if (job.products) report.products = job.products;
         const key = summaryPrefix + report.id;
         const saved = hasCache && remember(key, report);
         summaries.set(key, { report, saved, retryAt: 0 });
@@ -526,7 +537,8 @@
     }
 
     function waitingForCaptures(report) {
-        return report.captures.some(({ eventId }) => jobs.some(entry => entry.key === cachePrefix + eventId));
+        return [...report.captures, ...(report.products ?? [])]
+            .some(({ eventId }) => jobs.some(entry => entry.key === cachePrefix + eventId));
     }
 
     async function submitSummary() {
@@ -623,6 +635,14 @@
             const result = await post('events', '{"shop":' + JSON.stringify(first.shop) + ',"events":[' + entries.join(',') + ']}');
             let skipped = 0;
             try { skipped = JSON.parse(result.responseText).ignored ?? 0; } catch {}
+            if (skipped && productSnapshot && jobs.slice(0, entries.length)
+                .some(entry => entry.key === cachePrefix + productSnapshot.eventId)) {
+                if (entries.length > 1) {
+                    batchLimit = 1;
+                    return;
+                }
+                productSnapshot = undefined;
+            }
             dropped += skipped;
             uploaded += entries.length - skipped;
             removeQueued(entries.length, size);
@@ -634,9 +654,10 @@
             if ((status === 400 || status === 413) && entries.length > 1) {
                 batchLimit = 1;
             } else if (status === 400 || status === 413) {
+                if (first.key === cachePrefix + productSnapshot?.eventId) productSnapshot = undefined;
                 removeQueued(1, first.bytes);
                 dropped++;
-                notify('本机服务拒绝了一条经营概况回包（HTTP ' + status + '）', 'error');
+                notify('本机服务拒绝了一条采集回包（HTTP ' + status + '）', 'error');
             } else {
                 retryAt = Date.now() + 1500;
                 manualDrain = false;
@@ -676,10 +697,15 @@
         jobs.push({ shop: owner, json, bytes, key, saved });
         queuedBytes += bytes;
         const status = event.data?.st;
+        const successful = event.status >= 200 && event.status < 300 && (status === undefined || status === 0 || status === '0');
+        const pageResult = event.data?.page_result;
+        if (task?.phase === 'products' && event.path === productListPath && successful
+            && Array.isArray(event.data?.data) && pageResult && typeof pageResult === 'object' && !Array.isArray(pageResult)) {
+            productSnapshot = { shopId: owner.id, eventId: event.id };
+        }
         const metrics = overview && event.data?.data?.module_data?.homepage_core_index?.compass_general_multi_index_card_value?.data?.[0];
         const allSales = !event.query?.operate_type || event.query.operate_type === '0';
-        if (event.status >= 200 && event.status < 300 && metrics && (!task || allSales)
-            && (status === undefined || status === 0 || status === '0')) {
+        if (successful && metrics && (!task || allSales)) {
             const count = expectedMetrics.filter(name => Object.hasOwn(metrics, name)).length;
             if (period) {
                 if (period.date_type === promotionDateType && period.activity_id && !task && !selectingRange) {
@@ -721,7 +747,7 @@
         drainTentative(owner);
         const input = message.event;
         if (enabled && input?.host === 'compass.jinritemai.com' && Object.hasOwn(input, 'data')
-            && (input.path === corePath || (page.location.pathname.replace(/\/$/, '') === productPage
+            && (input.path === corePath || (atProductList()
                 && productEndpoint(input.path, key => input.query?.[key], productRoutes)))
             && message.ended && ['fetch', 'xhr'].includes(input.transport) && input.method === 'GET'
             && Number.isInteger(input.status) && input.status >= 100 && input.status <= 599) {
@@ -781,6 +807,9 @@
             if (job?.targets?.length === 3 && Number.isInteger(job.index) && job.index >= 0
                 && job.index < job.targets.length && job.expiresAt > Date.now()
                 && Object.hasOwn(ranges, job.range) && Array.isArray(job.incomplete)) {
+                if (job.products !== undefined && (!Array.isArray(job.products) || job.products.length !== job.index
+                    || !['overview', 'products'].includes(job.phase) || !Array.isArray(job.captures)
+                    || job.captures.length !== job.index + (job.phase === 'products' ? 1 : 0))) return;
                 const period = parsePeriod(job.period) ?? (presetPeriods[job.range] && resolvePeriod(job.range));
                 const expectedType = job.range === 'custom' ? customDateType
                     : job.range === 'promotion' ? promotionDateType : presetPeriods[job.range]?.dateType;
@@ -1025,13 +1054,42 @@
         }, '未能读取罗盘可切换店铺', 15000, run);
     }
 
+    function atOverview() {
+        return /^\/shop\/?$/.test(page.location.pathname);
+    }
+
+    function atProductList() {
+        return page.location.pathname.replace(/\/$/, '') === productPage;
+    }
+
     function reloadOverview() {
-        if (/^\/shop\/?$/.test(page.location.pathname)) page.location.reload();
+        if (atOverview()) page.location.reload();
         else page.location.assign(compass + '/shop');
     }
 
     function readyForNavigation() {
         return !sending && (autoSync ? !jobs.length : jobs.every(entry => entry.saved));
+    }
+
+    async function captureOverview(job, account, run) {
+        const snapshotKey = `${account.id}:${periodKey(job.period)}`;
+        try {
+            const selection = await applyRange(job.range, run, account, job.period);
+            independentRange = selection.independent ? job.range : '';
+        } catch (error) {
+            if (run !== cycle || currentShop()?.id !== account.id || !coreSnapshots.has(snapshotKey)) throw error;
+            notify(error.message, 'warning');
+        }
+        const capture = await waitFor(() => {
+            const candidate = coreSnapshots.get(snapshotKey);
+            if (!candidate || !readyForNavigation() || Date.now() - candidate.at < 1500) return;
+            return candidate;
+        }, account.name + ' 未收到所选时间的经营概况回包，或回包尚未保存', 35000, run);
+        if (capture.count < expectedMetrics.length) {
+            job.incomplete.push(`${account.name} ${capture.count}/${expectedMetrics.length}`);
+            notify(account.name + ' 只回传 ' + capture.count + ' 项，请核对罗盘指标配置', 'warning');
+        }
+        job.captures?.push({ shopId: account.id, eventId: capture.eventId });
     }
 
     async function advanceTask() {
@@ -1042,32 +1100,37 @@
         try {
             if (job.navigation && job.navigation !== documentId) {
                 const target = job.targets[job.index];
-                notify('正在采集 ' + target.name + ' · ' + ranges[job.range]);
+                const productPhase = job.phase === 'products';
+                notify('正在采集 ' + target.name + ' · ' + (productPhase ? '商品列表' : ranges[job.range]));
                 const account = await waitFor(() => {
                     const active = currentShop();
                     return matching(active, target) ? active : null;
                 }, '未确认切换后的店铺「' + target.name + '」', 35000, run);
-                if (!/^\/shop\/?$/.test(page.location.pathname)) {
-                    reloadOverview();
-                    return;
+                if (productPhase) {
+                    if (!atProductList() || job.captures[job.index]?.shopId !== account.id) {
+                        throw new Error('未能打开「' + target.name + '」的商品列表，请重新采集');
+                    }
+                    const capture = await waitFor(() => {
+                        if (!atProductList() || currentShop()?.id !== account.id) throw new Error('商品列表页或店铺已切换，请重新采集');
+                        return productSnapshot?.shopId === account.id && readyForNavigation() ? productSnapshot : undefined;
+                    }, target.name + ' 未收到有效的商品列表回包，或回包尚未保存', 35000, run);
+                    job.products.push(capture);
+                    job.phase = 'overview';
+                } else {
+                    if (!atOverview()) {
+                        reloadOverview();
+                        return;
+                    }
+                    await captureOverview(job, account, run);
+                    if (job.products) {
+                        target.id = account.id;
+                        job.phase = 'products';
+                        job.navigation = documentId;
+                        saveTask(job);
+                        page.location.assign(compass + productPage);
+                        return;
+                    }
                 }
-                try {
-                    const selection = await applyRange(job.range, run, account, job.period);
-                    independentRange = selection.independent ? job.range : '';
-                } catch (error) {
-                    if (run !== cycle || currentShop()?.id !== account.id || !coreSnapshots.has(`${account.id}:${periodKey(job.period)}`)) throw error;
-                    notify(error.message, 'warning');
-                }
-                const capture = await waitFor(() => {
-                    const candidate = coreSnapshots.get(`${account.id}:${periodKey(job.period)}`);
-                    if (!candidate || !readyForNavigation() || Date.now() - candidate.at < 1500) return;
-                    return candidate;
-                }, target.name + ' 未收到所选时间的经营概况回包，或回包尚未保存', 35000, run);
-                if (capture.count < expectedMetrics.length) {
-                    job.incomplete.push(`${target.name} ${capture.count}/${expectedMetrics.length}`);
-                    notify(target.name + ' 只回传 ' + capture.count + ' 项，请核对罗盘指标配置', 'warning');
-                }
-                job.captures?.push({ shopId: account.id, eventId: capture.eventId });
                 job.index++;
                 job.navigation = '';
                 if (job.index === job.targets.length) {
@@ -1076,7 +1139,8 @@
                     if (job.incomplete.length) {
                         notify('采集结束。指标未齐：' + job.incomplete.join('、'), 'warning');
                     } else {
-                        notify(autoSync ? '三家店铺的经营概况已同步到后台' : '三家店铺的经营概况已缓存，可手动同步', 'success');
+                        const scope = job.products ? '经营概况和商品列表' : '经营概况';
+                        notify(`三家店铺的${scope}${autoSync ? '已同步到后台' : '已缓存，可手动同步'}`, 'success');
                     }
                     return;
                 }
@@ -1137,7 +1201,7 @@
             }
             saveTask({
                 id: crypto.randomUUID(), targets, index: 0, navigation: '', range, period,
-                incomplete: [], captures: [], expiresAt: Date.now() + 5 * 60 * 1000,
+                phase: 'overview', incomplete: [], captures: [], products: [], expiresAt: Date.now() + 10 * minuteMilliseconds,
             });
         } catch (error) {
             if (run === cycle) notify(error.message, 'error');
@@ -1151,7 +1215,7 @@
     function runScheduledTask() {
         const now = Date.now();
         if (!schedule?.nextAt || schedule.nextAt > now || !enabled || task || running || selectingRange || restoringRange
-            || panel?.customForm.hidden === false || !/^\/shop\/?$/.test(page.location.pathname) || !currentShop()) return;
+            || panel?.customForm.hidden === false || (!atOverview() && !atProductList()) || !currentShop()) return;
         if (saveSchedule({ minutes: schedule.minutes, nextAt: now + schedule.minutes * minuteMilliseconds })) void startTask();
     }
 
@@ -1161,7 +1225,7 @@
         panel.name.textContent = owner?.name ?? '等待确认店铺';
         const awaiting = tentative.length ? ' · 待确认 ' + tentative.length : '';
         panel.tally.textContent = '本页已同步 ' + uploaded + ' · 待同步 ' + jobs.length + awaiting + ' · 未上报 ' + dropped;
-        const nativeTab = !restoreRange && !independentRange && overviewTabs()?.find(tab => tab.getAttribute('aria-selected') === 'true');
+        const nativeTab = atOverview() && !restoreRange && !independentRange && overviewTabs()?.find(tab => tab.getAttribute('aria-selected') === 'true');
         const actualRange = nativeTab && nativeRange(nativeTab);
         if (!task && !running && !selectingRange && actualRange && actualRange !== range) {
             range = actualRange;
@@ -1199,7 +1263,7 @@
         panel.stop.hidden = !task && !running;
         panel.progress.hidden = !task;
         panel.progress.value = task?.index ?? 0;
-        panel.step.textContent = task ? (task.index + 1) + ' / 3' : '';
+        panel.step.textContent = task ? `${task.index + 1} / 3 · ${task.phase === 'products' ? '商品列表' : '经营概况'}` : '';
     }
 
     function mountPanel() {
@@ -1483,7 +1547,7 @@
     doc.addEventListener('click', event => {
         if (event.target?.closest?.(modal + ' ' + shopRow) && shop) transition();
         const tab = event.isTrusted && event.target?.closest?.('[role="tab"]');
-        if (!task && tab && overviewTabs()?.includes(tab)) {
+        if (atOverview() && !task && tab && overviewTabs()?.includes(tab)) {
             restoreRange = false;
             independentRange = '';
             rangeChoice++;
@@ -1515,7 +1579,7 @@
         }
         mountPanel();
         if (panel) panel.host.hidden = false;
-        if (restoreRange && !restoringRange && !task && !running && /^\/shop\/?$/.test(page.location.pathname) && overviewRange(range)) {
+        if (restoreRange && !restoringRange && !task && !running && atOverview() && overviewRange(range)) {
             restoringRange = true;
             const restoring = range;
             const choice = rangeChoice;

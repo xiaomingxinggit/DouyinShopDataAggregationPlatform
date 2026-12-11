@@ -216,11 +216,9 @@ function parseShops(payload) {
   return [...shops.values()]
 }
 
-function parseSummary(payload) {
-  const { id, range, captures } = payload ?? {}
-  const invalid = () => new RequestError(400, '汇总需包含任务编号、采集周期和三个不同店铺的回包编号。')
-  if (typeof id !== 'string' || !uuid.test(id) || !isText(range, 128)
-    || !Array.isArray(captures) || captures.length !== 3) throw invalid()
+function parseSummaryReferences(captures, message) {
+  const invalid = () => new RequestError(400, message)
+  if (!Array.isArray(captures) || captures.length !== 3) throw invalid()
   const references = captures.map(entry => {
     const { shopId, eventId } = entry ?? {}
     if (typeof shopId !== 'string' || !shopIdPattern.test(shopId)
@@ -229,7 +227,21 @@ function parseSummary(payload) {
   })
   if (new Set(references.map(ref => ref.shopId)).size !== 3
     || new Set(references.map(ref => ref.eventId)).size !== 3) throw invalid()
-  return { id: id.toLowerCase(), range: range.trim(), references }
+  return references
+}
+
+function parseSummary(payload, manual) {
+  const { id, range, captures, products } = payload ?? {}
+  const message = '汇总需包含任务编号、采集周期和三个不同店铺的回包编号。'
+  if (typeof id !== 'string' || !uuid.test(id) || !isText(range, 128)) throw new RequestError(400, message)
+  const references = parseSummaryReferences(captures, message)
+  const productReferences = manual || products === undefined ? undefined : parseSummaryReferences(products,
+    '商品汇总需包含三个不同店铺的商品列表回包编号。')
+  const shops = new Set(references.map(ref => ref.shopId))
+  if (productReferences?.some(ref => !shops.has(ref.shopId))) {
+    throw new RequestError(422, '经营概况和商品列表的店铺不一致。')
+  }
+  return { id: id.toLowerCase(), range: range.trim(), references, productReferences }
 }
 
 function summaryPeriod(query) {
@@ -320,9 +332,12 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
     }
   }
 
-  function queueArchivedSummary({ id, range, references }, manual) {
+  function queueArchivedSummary({ id, range, references, productReferences }, manual) {
     const captures = references.map(ref => store.summaryCapture(ref.shopId, ref.eventId))
     if (captures.some(capture => !capture)) throw new RequestError(409, '三家店铺的经营概况尚未全部归档。')
+    if (productReferences?.some(ref => !store.hasProductListCapture(ref.shopId, ref.eventId))) {
+      throw new RequestError(409, '三家店铺的商品列表尚未全部归档。')
+    }
     if (captures.some(({ event }) => !Object.keys(readCompassMetrics(event.data)).length)) {
       throw new RequestError(422, '至少一家店铺未返回经营指标。')
     }
@@ -391,7 +406,7 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
           if (req.headers['x-compass-dashboard'] !== '1') throw new RequestError(403, '请从本机总控操作钉钉汇总。')
         } else if (!allowedWrite(req, origin)) throw new RequestError(403, '采集脚本来源无效。')
         if (!sendSummary) throw new RequestError(503, '钉钉机器人尚未配置。')
-        const status = queueArchivedSummary(parseSummary(await readJson(req)), manual)
+        const status = queueArchivedSummary(parseSummary(await readJson(req), manual), manual)
         writeJson(res, 200, { status })
         deliverSummaries()
         return

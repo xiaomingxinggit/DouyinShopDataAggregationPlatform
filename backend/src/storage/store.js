@@ -5,8 +5,9 @@ const { DatabaseSync } = require('node:sqlite')
 const businessRows = 'is_business = 1 AND has_data = 1'
 const pageBytes = 5 * 1024 * 1024
 const CORE_PATH = '/compass_api/shop/common/homepage/core_index_v3'
+const PRODUCT_LIST_PATH = '/compass_api/shop/product/product/product_list'
 const productCaptures = [
-  { path: '/compass_api/shop/product/product/product_list' },
+  { path: PRODUCT_LIST_PATH },
   { path: '/compass_api/config_center/data_range_v2', context: ['data_type', 'shop_product_list'] },
   { path: '/compass_api/config_center/shop/index_config', context: ['scene_identity', 'shop_product_list_index_with_ad'] },
 ]
@@ -17,12 +18,12 @@ const productRoutes = productCaptures.map(({ path, context }) => {
   return context ? `(${route} AND json_extract(event_json, '$.query.${context[0]}') = '${context[1]}')` : route
 })
 const productRows = `${getBusinessRows} AND (${productRoutes.join(' OR ')})`
-const successfulCoreRows = `${coreRows}
-  AND json_extract(event_json, '$.status') BETWEEN 200 AND 299
-  AND json_type(event_json, '$.data.data') = 'object'
+const successfulResponse = `json_extract(event_json, '$.status') BETWEEN 200 AND 299
   AND (json_type(event_json, '$.data.st') IS NULL
     OR (json_type(event_json, '$.data.st') IN ('integer', 'real', 'text')
       AND json_extract(event_json, '$.data.st') IN (0, '0')))`
+const successfulCoreRows = `${coreRows} AND ${successfulResponse}
+  AND json_type(event_json, '$.data.data') = 'object'`
 
 const eventsSchema = `
   CREATE TABLE capture_events (
@@ -74,6 +75,13 @@ class CaptureStore {
         SELECT s.name, e.event_json FROM capture_events AS e
         JOIN capture_shops AS s ON s.id = e.shop_id
         WHERE e.shop_id = ? AND e.id = ? AND ${successfulCoreRows}
+      `)
+      this.readProductListCapture = this.database.prepare(`
+        SELECT 1 FROM capture_events
+        WHERE shop_id = ? AND id = ? AND ${getBusinessRows} AND ${successfulResponse}
+          AND json_extract(event_json, '$.path') = '${PRODUCT_LIST_PATH}'
+          AND json_type(event_json, '$.data.data') = 'array'
+          AND json_type(event_json, '$.data.page_result') = 'object'
       `)
       this.readSummaryCandidates = this.database.prepare(`
         SELECT shop_id, id, json_extract(event_json, '$.recordedAt') AS recorded_at,
@@ -226,6 +234,10 @@ class CaptureStore {
   summaryCapture(shopId, eventId) {
     const row = this.readSummaryCapture.get(shopId, eventId)
     if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
+  }
+
+  hasProductListCapture(shopId, eventId) {
+    return Boolean(this.readProductListCapture.get(shopId, eventId))
   }
 
   latestSummaryCaptures() {
