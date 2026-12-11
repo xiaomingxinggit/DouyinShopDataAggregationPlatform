@@ -65,7 +65,31 @@ class CaptureStore {
         JOIN capture_shops AS s ON s.id = e.shop_id
         WHERE e.shop_id = ? AND e.id = ? AND ${successfulCoreRows}
       `)
-      this.readSummaryKey = this.database.prepare('SELECT capture_key FROM capture_summaries WHERE id = ?')
+      this.readSummaryCandidates = this.database.prepare(`
+        SELECT shop_id, id, json_extract(event_json, '$.recordedAt') AS recorded_at,
+               json_extract(event_json, '$.query.date_type') AS date_type,
+               json_extract(event_json, '$.query.begin_date') AS begin_date,
+               json_extract(event_json, '$.query.end_date') AS end_date,
+               COALESCE(json_extract(event_json, '$.query.activity_id'), '') AS activity_id,
+               COALESCE(json_extract(event_json, '$.query.operate_type'), '0') AS operate_type
+        FROM capture_events
+        WHERE ${successfulCoreRows}
+          AND json_type(event_json, '$.query.date_type') = 'text'
+          AND json_type(event_json, '$.query.begin_date') = 'text'
+          AND json_type(event_json, '$.query.end_date') = 'text'
+          AND CASE WHEN json_type(event_json, '$.data.data.module_data') = 'object' THEN EXISTS (
+            SELECT 1 FROM json_each(event_json, '$.data.data.module_data') AS module
+            WHERE json_type(CASE WHEN module.type = 'object' THEN module.value END,
+                            '$.compass_general_multi_index_card_value.data') = 'array'
+              AND EXISTS (
+                SELECT 1 FROM json_each(CASE WHEN module.type = 'object' THEN module.value END,
+                                        '$.compass_general_multi_index_card_value.data') AS metric_row
+                WHERE EXISTS (SELECT 1 FROM json_each(CASE WHEN metric_row.type = 'object' THEN metric_row.value END))
+              )
+          ) ELSE EXISTS (SELECT 1 FROM json_each(event_json, '$.data.data')) END
+        ORDER BY recorded_at DESC, sequence DESC
+      `)
+      this.readSummaryKey = this.database.prepare('SELECT capture_key, sent_at FROM capture_summaries WHERE id = ?')
       this.insertSummary = this.database.prepare(`
         INSERT INTO capture_summaries (id, capture_key, content, available_at)
         VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING
@@ -192,6 +216,29 @@ class CaptureStore {
   summaryCapture(shopId, eventId) {
     const row = this.readSummaryCapture.get(shopId, eventId)
     if (row) return { shop: { id: shopId, name: row.name }, event: JSON.parse(row.event_json) }
+  }
+
+  latestSummaryCaptures() {
+    const periods = new Map()
+    for (const row of this.readSummaryCandidates.iterate()) {
+      const key = JSON.stringify([row.date_type, row.begin_date, row.end_date, row.activity_id, row.operate_type])
+      let shops = periods.get(key)
+      if (!shops) {
+        shops = new Map()
+        periods.set(key, shops)
+      }
+      if (shops.has(row.shop_id)) continue
+      shops.set(row.shop_id, row.id)
+      if (shops.size === 3) {
+        // Descending capture time makes this the newest completed three-shop period.
+        return [...shops].map(([shopId, eventId]) => this.summaryCapture(shopId, eventId))
+      }
+    }
+  }
+
+  summaryState(id, prefix = 'manual:') {
+    const row = this.readSummaryKey.get(id)
+    if (row?.capture_key.startsWith(prefix)) return row.sent_at === null ? 'queued' : 'sent'
   }
 
   queueSummary(id, captureKey, content) {

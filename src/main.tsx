@@ -6,6 +6,7 @@ import {
   metricFields, metricGroups, overviewMetrics,
 } from './overview'
 import type { CaptureQuery, MetricField } from './overview'
+import { ManualPush } from './ManualPush'
 import './style.css'
 
 type Shop = { id: string; name: string }
@@ -187,6 +188,7 @@ function Dashboard() {
       <header>
         <h1>罗盘采集总控</h1>
         <div className="header-actions">
+          <ManualPush />
           <a className="action" href="/compass_collector.user.js">安装采集脚本</a>
           <a className="action" href="/compass_collector.user.js" target="_blank" rel="noopener">更新油猴脚本</a>
         </div>

@@ -52,6 +52,20 @@ async function post(collector, route, payload, origin = 'https://compass.jinrite
   return response.status
 }
 
+function manualRequest(collector, { id, payload, origin = collector.origin, authorize = true } = {}) {
+  const url = new URL('/api/compass/summary/manual', collector.origin)
+  if (id) url.searchParams.set('id', id)
+  const headers = { Origin: origin }
+  if (payload) {
+    headers['Content-Type'] = 'application/json'
+    if (authorize) headers['X-Compass-Dashboard'] = '1'
+  }
+  return fetch(url, {
+    method: payload ? 'POST' : 'GET', headers,
+    body: payload && JSON.stringify(payload), signal: AbortSignal.timeout(3000),
+  })
+}
+
 test('queues one DingTalk summary for the exact three archived shop captures', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'compass-summary-'))
   const databasePath = join(directory, 'compass.sqlite')
@@ -118,6 +132,94 @@ test('queues one DingTalk summary for the exact three archived shop captures', a
     await collector.close()
     assert.deepEqual(messages, [content])
   } finally {
+    await collector?.close()
+    for (const suffix of ['', '-shm', '-wal']) await rm(databasePath + suffix, { force: true })
+    await rmdir(directory)
+  }
+})
+
+test('previews a complete archive and sends a manual copy once per request', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'compass-manual-summary-'))
+  const databasePath = join(directory, 'compass.sqlite')
+  const delivery = new EventEmitter()
+  const manualSend = Promise.withResolvers()
+  const messages = []
+  const sendSummary = async content => {
+    messages.push(content)
+    delivery.emit('sending')
+    if (messages.length === 2) await manualSend.promise
+  }
+  let collector
+  try {
+    collector = await listen(databasePath, sendSummary)
+    const recent = capture(90, '2026-12-11T10:00:00.000Z')
+    recent.query.date_type = '23'
+    recent.query.begin_date = '2026/11/11 00:00:00'
+    const events = [11, 22, 33].map(count => capture(count))
+    for (const [index, event] of [events[0], events[1], recent].entries()) {
+      assert.equal(await post(collector, 'events', { shop: shops[index], events: [event] }), 200)
+    }
+    const incomplete = await manualRequest(collector)
+    assert.equal(incomplete.status, 200)
+    assert.deepEqual(await incomplete.json(), { configured: true, preview: null })
+
+    const latest = capture(77, '2026-12-11T09:00:00.000Z')
+    assert.equal(await post(collector, 'events', { shop: shops[0], events: [latest] }), 200)
+    assert.equal(await post(collector, 'events', { shop: shops[2], events: [events[2]] }), 200)
+    const previewResponse = await manualRequest(collector)
+    assert.equal(previewResponse.status, 200)
+    const { configured, preview } = await previewResponse.json()
+    assert.equal(configured, true)
+    assert.equal(preview.range, '近7天')
+    assert.equal(preview.query.begin_date, events[2].query.begin_date)
+    assert.equal(preview.query.end_date, events[2].query.end_date)
+    assert.deepEqual([...preview.captures].sort((a, b) => a.shopId.localeCompare(b.shopId)),
+      shops.map((shop, index) => {
+        const event = index === 0 ? latest : events[index]
+        return { shopId: shop.id, shopName: shop.name, eventId: event.id, recordedAt: event.recordedAt, metricCount: 4 }
+      }))
+    assert.equal(messages.length, 0)
+
+    const job = {
+      id: randomUUID(), range: preview.range,
+      captures: preview.captures.map(({ shopId, eventId }) => ({ shopId, eventId })),
+    }
+    assert.equal((await manualRequest(collector, { id: job.id })).status, 404)
+    assert.equal((await manualRequest(collector, { payload: job, authorize: false })).status, 403)
+    for (const origin of ['https://compass.jinritemai.com', `chrome-extension://${'a'.repeat(32)}`]) {
+      assert.equal((await manualRequest(collector, { origin })).status, 403)
+      assert.equal((await manualRequest(collector, { origin, payload: job })).status, 403)
+    }
+    assert.equal(messages.length, 0)
+
+    await Promise.all([
+      once(delivery, 'sending', { signal: AbortSignal.timeout(3000) }),
+      post(collector, 'summary', { ...job, id: randomUUID() }).then(status => assert.equal(status, 200)),
+    ])
+    const [, first, retry] = await Promise.all([
+      once(delivery, 'sending', { signal: AbortSignal.timeout(3000) }),
+      manualRequest(collector, { payload: job }),
+      manualRequest(collector, { payload: job }),
+    ])
+    for (const response of [first, retry, await manualRequest(collector, { id: job.id })]) {
+      assert.equal(response.status, 200)
+      assert.equal((await response.json()).status, 'queued')
+    }
+    assert.equal(messages.length, 2)
+    assert.match(messages[1], /成交订单数[^\n\d]*77/)
+    assert.doesNotMatch(messages[1], /成交订单数[^\n\d]*90/)
+
+    manualSend.resolve()
+    await collector.close()
+    collector = await listen(databasePath, sendSummary)
+    for (const response of [await manualRequest(collector, { id: job.id }), await manualRequest(collector, { payload: job })]) {
+      assert.equal(response.status, 200)
+      assert.equal((await response.json()).status, 'sent')
+    }
+    await collector.close()
+    assert.equal(messages.length, 2)
+  } finally {
+    manualSend.resolve()
     await collector?.close()
     for (const suffix of ['', '-shm', '-wal']) await rm(databasePath + suffix, { force: true })
     await rmdir(directory)

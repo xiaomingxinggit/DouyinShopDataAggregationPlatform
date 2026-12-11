@@ -45,6 +45,13 @@ footer [role="status"] { margin: 0; }
 dialog { max-width: min(54rem, calc(100vw - 2rem)); width: 100%; border: 1px solid var(--line); border-radius: .6rem; background: var(--card); color: var(--ink); }
 dialog::backdrop { background: rgb(13 23 39 / 60%); }
 dialog h2 { font-size: 1rem; overflow-wrap: anywhere; }
+.manual-push { max-width: min(33rem, calc(100vw - 2rem)); padding: 1.15rem; }
+.manual-push-range { margin: .6rem 0; }
+.manual-push-shops { margin: 0; padding: 0; list-style: none; }
+.manual-push-shops li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .2rem .65rem; padding: .55rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.manual-push-shops .muted { font-size: .875rem; }
+.manual-push footer { border-top: 1px solid var(--line); padding-top: .8rem; }
+.manual-push footer .action { margin-inline-start: auto; }
 pre { max-height: 65vh; overflow: auto; padding: .75rem; background: var(--page); }
 button[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .metric-count { padding-inline-start: .35rem; color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; }

@@ -14,6 +14,7 @@ const COMPASS_ORIGIN = `https://${COMPASS_HOST}`
 const eventsPath = '/api/compass/events'
 const shopsPath = '/api/compass/shops'
 const summaryPath = '/api/compass/summary'
+const manualSummaryPath = '/api/compass/summary/manual'
 const statusPath = '/api/compass/status'
 const operationStatusPath = '/api/compass/operation-status'
 const streamPath = '/api/compass/stream'
@@ -29,6 +30,9 @@ const captureHost = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const summaryRetryMs = 60_000
 const summaryPeriodKeys = ['date_type', 'begin_date', 'end_date', 'activity_id', 'operate_type']
+const summaryRanges = new Map([
+  ['1', '实时'], ['20', '近1天'], ['21', '近7天'], ['23', '近30天'], ['100', '活动周期'], ['999', '自定义'],
+])
 const controls = /[\u0000-\u001f\u007f]/
 const privateKey = /cookie|authorization|authentication|^auth(?:$|key|code|header|info|data|id|payload)|headers|password|passcode|credential|secret|session|csrf|token|signature|verifyfp|abogus|xbogus|msnonce|fingerprint|^(?:fp|sign|prototype|constructor|proto)$|phonenum|mobile|email|phone|idcard|consignee|receiver|deliveryaddress|shippingaddress|(?:buyer|customer|recipient|user)(?:id|name|uid|nickname|phone|email|address|info|list)/i
 const embeddedLink = /(?:https?:\/\/|\/\/[^\s/]+\/|data:[a-z]+\/)[^\s<>"']*/gi
@@ -202,6 +206,24 @@ function summaryPeriod(query) {
   return summaryPeriodKeys.map(key => query?.[key] ?? (key === 'operate_type' ? '0' : '')).join('|')
 }
 
+function summaryRange(query) {
+  return summaryRanges.get(query?.date_type) ?? '经营概况'
+}
+
+function summaryPreview(captures) {
+  if (!captures?.length) return null
+  const query = Object.fromEntries(summaryPeriodKeys.flatMap(key => {
+    const value = captures[0].event.query?.[key]
+    return value === undefined ? [] : [[key, value]]
+  }))
+  return {
+    range: summaryRange(query),
+    query,
+    captures: captures.map(({ shop, event }) => ({ shopId: shop.id, shopName: shop.name, eventId: event.id,
+      recordedAt: event.recordedAt, metricCount: Object.keys(readCompassMetrics(event.data)).length })),
+  }
+}
+
 function readLimit(url) {
   const raw = url.searchParams.get('limit') ?? '50'
   if (!/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 200) throw new RequestError(400, 'limit 须为 1 到 200。')
@@ -262,6 +284,28 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
     }
   }
 
+  function queueArchivedSummary({ id, range, references }, manual) {
+    const captures = references.map(ref => store.summaryCapture(ref.shopId, ref.eventId))
+    if (captures.some(capture => !capture)) throw new RequestError(409, '三家店铺的经营概况尚未全部归档。')
+    if (captures.some(({ event }) => !Object.keys(readCompassMetrics(event.data)).length)) {
+      throw new RequestError(422, '至少一家店铺未返回经营指标。')
+    }
+    if (new Set(captures.map(capture => summaryPeriod(capture.event.query))).size !== 1) {
+      throw new RequestError(422, '三家店铺的采集周期或售卖类型不一致。')
+    }
+    const archives = references.map(({ shopId, eventId }) => `${shopId}:${eventId}`).sort().join(',')
+    const captureKey = manual ? `manual:${id}:${archives}` : archives
+    let content
+    try {
+      content = formatCompassSummary(manual ? summaryRange(captures[0].event.query) : range, captures)
+    } catch (error) {
+      if (error instanceof RangeError) throw new RequestError(422, error.message)
+      throw error
+    }
+    if (!store.queueSummary(id, captureKey, content)) throw new RequestError(422, '任务编号已用于另一份汇总。')
+    return manual ? store.summaryState(id, 'manual:') : 'ok'
+  }
+
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -288,36 +332,35 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
         res.writeHead(200, { 'Content-Type': `${contentType}; charset=utf-8` }).end(source)
         return
       }
-      if (![statusPath, eventsPath, shopsPath, streamPath, operationStatusPath, summaryPath].includes(route)) throw new RequestError(404, '接口不存在。')
-      if (route === summaryPath) {
+      if (route === summaryPath || route === manualSummaryPath) {
+        const manual = route === manualSummaryPath
+        if (manual && !allowedRead(req, origin)) throw new RequestError(403, '请从本机总控操作钉钉汇总。')
+        if (manual && req.method === 'GET') {
+          const id = url.searchParams.get('id')
+          if (id === null) {
+            writeJson(res, 200, { configured: Boolean(sendSummary), preview: summaryPreview(store.latestSummaryCaptures()) })
+          } else {
+            if (!uuid.test(id)) throw new RequestError(400, '任务编号无效。')
+            const status = store.summaryState(id.toLowerCase(), 'manual:')
+            if (!status) throw new RequestError(404, '未找到这次手动推送。')
+            writeJson(res, 200, { status })
+          }
+          return
+        }
         if (req.method !== 'POST') {
-          res.setHeader('Allow', 'POST')
+          res.setHeader('Allow', manual ? 'GET, POST' : 'POST')
           throw new RequestError(405, '请求方式不支持。')
         }
-        if (!allowedWrite(req, origin)) throw new RequestError(403, '采集脚本来源无效。')
+        if (manual) {
+          if (req.headers['x-compass-dashboard'] !== '1') throw new RequestError(403, '请从本机总控操作钉钉汇总。')
+        } else if (!allowedWrite(req, origin)) throw new RequestError(403, '采集脚本来源无效。')
         if (!sendSummary) throw new RequestError(503, '钉钉机器人尚未配置。')
-        const { id, range, references } = parseSummary(await readJson(req))
-        const captures = references.map(ref => store.summaryCapture(ref.shopId, ref.eventId))
-        if (captures.some(capture => !capture)) throw new RequestError(409, '三家店铺的经营概况尚未全部归档。')
-        if (captures.some(({ event }) => !Object.keys(readCompassMetrics(event.data)).length)) {
-          throw new RequestError(422, '至少一家店铺未返回经营指标。')
-        }
-        if (new Set(captures.map(capture => summaryPeriod(capture.event.query))).size !== 1) {
-          throw new RequestError(422, '三家店铺的采集周期或售卖类型不一致。')
-        }
-        const captureKey = references.map(({ shopId, eventId }) => `${shopId}:${eventId}`).sort().join(',')
-        let content
-        try {
-          content = formatCompassSummary(range, captures)
-        } catch (error) {
-          if (error instanceof RangeError) throw new RequestError(422, error.message)
-          throw error
-        }
-        if (!store.queueSummary(id, captureKey, content)) throw new RequestError(422, '任务编号已用于另一份汇总。')
-        writeJson(res, 200, { status: 'ok' })
+        const status = queueArchivedSummary(parseSummary(await readJson(req)), manual)
+        writeJson(res, 200, { status })
         deliverSummaries()
         return
       }
+      if (![statusPath, eventsPath, shopsPath, streamPath, operationStatusPath].includes(route)) throw new RequestError(404, '接口不存在。')
       if ((route === eventsPath || route === shopsPath) && req.method === 'POST') {
         if (!allowedWrite(req, origin)) throw new RequestError(403, '采集脚本来源无效。')
         const payload = await readJson(req)
