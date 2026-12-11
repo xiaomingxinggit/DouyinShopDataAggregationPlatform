@@ -7,6 +7,8 @@ import {
 } from './overview'
 import type { CaptureQuery, MetricField } from './overview'
 import { ManualPush } from './ManualPush'
+import { ProductPage } from './ProductPage'
+import type { ProductSnapshot } from './ProductPage'
 import './style.css'
 
 type Shop = { id: string; name: string }
@@ -15,11 +17,12 @@ type Capture = {
   id: string; shopId?: string; shopName?: string; recordedAt: string; transport: string
   method: string; host: string; path: string; status: number | null; data?: unknown
 }
-type Page = { shops?: Shop[]; latestCore?: Snapshot[]; events: Capture[]; nextBefore: string | null }
+type Page = { shops?: Shop[]; latestCore?: Snapshot[]; latestProducts?: ProductSnapshot[]; events: Capture[]; nextBefore: string | null }
 type PageResult = { key: string; data?: Page; error?: boolean }
 
 const tabs = [
   { id: 'operation', label: '经营概况', path: '/api/compass/operation-status' },
+  { id: 'products', label: '商品列表', path: '/api/compass/products' },
   { id: 'records', label: '采集归档', path: '/api/compass/events' },
 ] as const
 type Tab = typeof tabs[number]
@@ -116,6 +119,7 @@ function Dashboard() {
   const tabButtons = useRef<(HTMLButtonElement | null)[]>([])
 
   const isArchive = active.id === 'records'
+  const isProducts = active.id === 'products'
   const before = isArchive ? archiveTrail.at(-1) : null
   const kind = isArchive ? archiveKind : ''
   const pageKey = JSON.stringify([active.id, selected, before, kind])
@@ -142,12 +146,14 @@ function Dashboard() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const query = new URLSearchParams({ limit: isArchive ? '50' : '1' })
+    const query = new URLSearchParams()
+    if (!isProducts) query.set('limit', isArchive ? '50' : '1')
     if (selected) query.set('shopId', selected)
     if (before) query.set('before', before)
     if (kind) query.set('kind', kind)
     setLoading(true)
-    void fetch(`${active.path}?${query}`, { signal: controller.signal }).then(async response => {
+    const url = query.size ? `${active.path}?${query}` : active.path
+    void fetch(url, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const payload = await response.json() as Page
       if (controller.signal.aborted) return
@@ -160,7 +166,7 @@ function Dashboard() {
       if (!controller.signal.aborted) setLoading(false)
     })
     return () => controller.abort()
-  }, [active.path, before, isArchive, kind, pageKey, requestVersion, selected])
+  }, [active.path, before, isArchive, isProducts, kind, pageKey, requestVersion, selected])
 
   useEffect(() => {
     if (!dirty || busy || focused || inspected || (isArchive && archiveTrail.length > 1)) return
@@ -233,7 +239,8 @@ function Dashboard() {
         hidden={tab.id !== active.id} onFocus={() => setFocused(true)} onBlur={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false)
         }}>
-        {tab.id === active.id && (isArchive ? <>
+        {tab.id === active.id && (isProducts ? <ProductPage shops={visibleShops} snapshots={data?.latestProducts}
+          busy={busy} error={Boolean(current?.error)} onRetry={() => setRequestVersion(version => version + 1)} /> : isArchive ? <>
           <p className="muted archive-note">包含此前保留的采集记录。</p>
           <ArchiveTable events={data?.events ?? []} busy={busy}
             error={Boolean(current?.error)} onInspect={setInspected} />

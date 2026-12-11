@@ -24,6 +24,10 @@ const successfulResponse = `json_extract(event_json, '$.status') BETWEEN 200 AND
       AND json_extract(event_json, '$.data.st') IN (0, '0')))`
 const successfulCoreRows = `${coreRows} AND ${successfulResponse}
   AND json_type(event_json, '$.data.data') = 'object'`
+const successfulProductRows = `${getBusinessRows} AND ${successfulResponse}
+  AND json_extract(event_json, '$.path') = '${PRODUCT_LIST_PATH}'
+  AND json_type(event_json, '$.data.data') = 'array'
+  AND json_type(event_json, '$.data.page_result') = 'object'`
 
 const eventsSchema = `
   CREATE TABLE capture_events (
@@ -71,6 +75,15 @@ class CaptureStore {
         ORDER BY recordedAt DESC, sequence DESC
         LIMIT 1
       `)
+      this.readLatestProductSnapshot = this.database.prepare(`
+        SELECT json_extract(event_json, '$.recordedAt') AS recordedAt,
+               json_extract(event_json, '$.data') AS data,
+               json_extract(event_json, '$.query') AS query
+        FROM capture_events
+        WHERE shop_id = ? AND ${successfulProductRows}
+        ORDER BY recordedAt DESC, sequence DESC
+        LIMIT 1
+      `)
       this.readSummaryCapture = this.database.prepare(`
         SELECT s.name, e.event_json FROM capture_events AS e
         JOIN capture_shops AS s ON s.id = e.shop_id
@@ -78,10 +91,7 @@ class CaptureStore {
       `)
       this.readProductListCapture = this.database.prepare(`
         SELECT 1 FROM capture_events
-        WHERE shop_id = ? AND id = ? AND ${getBusinessRows} AND ${successfulResponse}
-          AND json_extract(event_json, '$.path') = '${PRODUCT_LIST_PATH}'
-          AND json_type(event_json, '$.data.data') = 'array'
-          AND json_type(event_json, '$.data.page_result') = 'object'
+        WHERE shop_id = ? AND id = ? AND ${successfulProductRows}
       `)
       this.readSummaryCandidates = this.database.prepare(`
         SELECT shop_id, id, json_extract(event_json, '$.recordedAt') AS recorded_at,
@@ -215,14 +225,20 @@ class CaptureStore {
     return {
       shops,
       ...this.list(limit, before, shopId, 'overview'),
-      latestCore: this.latestSnapshots(selected),
+      latestCore: this.latestSnapshots(selected, this.readLatestSnapshot),
     }
   }
 
-  latestSnapshots(shops) {
+  productsStatus(shopId) {
+    const shops = this.readShops.all()
+    const selected = shopId === null ? shops : shops.filter(shop => shop.id === shopId)
+    return { shops, latestProducts: this.latestSnapshots(selected, this.readLatestProductSnapshot), events: [], nextBefore: null }
+  }
+
+  latestSnapshots(shops, readSnapshot) {
     const snapshots = []
     for (const shop of shops) {
-      const result = this.readLatestSnapshot.get(shop.id)
+      const result = readSnapshot.get(shop.id)
       if (!result) continue
       const snapshot = { shopId: shop.id, recordedAt: result.recordedAt, data: JSON.parse(result.data) }
       if (result.query) snapshot.query = JSON.parse(result.query)

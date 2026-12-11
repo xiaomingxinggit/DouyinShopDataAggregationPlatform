@@ -246,6 +246,50 @@ test('archives product-list responses by shop without changing operation summari
   }
 })
 
+test('shows each shop’s latest successful product-list page in the product dashboard', async () => {
+  const collector = await listen(':memory:')
+  const productPath = '/compass_api/shop/product/product/product_list'
+  const older = event({ path: productPath, data: { data: [], page_result: { total: 0 } } })
+  const newest = event({ path: productPath, recordedAt: '2026-12-11T09:00:00.000Z',
+    query: { page_no: '2', page_size: '10' },
+    data: { st: '0', data: [{ cell_info: { pay_cnt: { index_values: { value: { value: 0, unit: 5 } } } } }],
+      page_result: { page_no: 2, page_size: 10, total: 11 } } })
+  const empty = event({ path: productPath, recordedAt: '2026-12-11T10:00:00.000Z',
+    data: { data: [], page_result: { total: 0 } } })
+  const rejectedAt = '2026-12-11T11:00:00.000Z'
+  const invalidProductList = [
+    event({ path: productPath, recordedAt: rejectedAt, status: 500, data: empty.data }),
+    event({ path: productPath, recordedAt: rejectedAt, data: { ...empty.data, st: 1 } }),
+    event({ path: productPath, recordedAt: rejectedAt, data: { ...empty.data, page_result: [] } }),
+    event({ path: '/compass_api/config_center/shop/index_config', recordedAt: rejectedAt,
+      query: { scene_identity: 'shop_product_list_index_with_ad' }, data: { data: { index_group_list: [] } } }),
+  ]
+
+  try {
+    assert.equal((await postJson(collector.origin, 'shops', { shops: [shop, secondShop, thirdShop] })).status, 200)
+    assert.equal((await post(collector.origin, [newest, older, ...invalidProductList])).status, 200)
+    assert.equal((await post(collector.origin, [event({ ...newest, id: randomUUID() }), empty], { shop: secondShop })).status, 200)
+
+    const url = `${collector.origin}/api/compass/products`
+    const response = await fetch(url)
+    assert.equal(response.status, 200)
+    const result = await response.json()
+    assert.deepEqual(result.shops.map(({ id, name }) => ({ id, name })), [shop, secondShop, thirdShop])
+    assert.deepEqual(result.latestProducts, [
+      { shopId: shop.id, recordedAt: newest.recordedAt, query: newest.query, data: newest.data },
+      { shopId: secondShop.id, recordedAt: empty.recordedAt, data: empty.data },
+    ])
+    assert.deepEqual(result.events, [])
+    assert.equal(result.nextBefore, null)
+    assert.deepEqual((await (await fetch(`${url}?shopId=${secondShop.id}`)).json()).latestProducts, [result.latestProducts[1]])
+    assert.deepEqual((await (await fetch(`${url}?shopId=${thirdShop.id}`)).json()).latestProducts, [])
+    assert.equal((await fetch(`${url}?shopId=invalid`)).status, 400)
+    assert.equal((await fetch(url, { headers: { Origin: 'https://example.org' } })).status, 403)
+  } finally {
+    await collector.close()
+  }
+})
+
 test('migrates legacy archive events to the bound shop without showing unrelated captures as business data', async () => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'compass-legacy-'))
   const databasePath = join(temporaryDirectory, 'compass.sqlite')

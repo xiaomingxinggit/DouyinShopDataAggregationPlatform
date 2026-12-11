@@ -65,3 +65,16 @@ button[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .metric-detail dt, .metric-grid dt { overflow-wrap: anywhere; }
 .metric-detail small { font-size: inherit; }
 .archive-note { margin: 0 0 .75rem; }
+.products-grid { display: grid; gap: .75rem; margin-bottom: 1rem; }
+.products-shop .scroller { margin-top: .65rem; }
+.products-shop .product-empty { margin-top: .65rem; }
+.product-table { min-width: 42rem; }
+.product-identity { min-width: 12rem; overflow-wrap: anywhere; }
+.product-identity small { display: block; margin-top: .15rem; font-weight: 400; }
+.product-value { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.product-value small { display: block; color: var(--muted); }
+.products-retry { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-bottom: .75rem; }
+.products-retry p { margin: 0; }
+.product-metrics-dialog { max-width: min(34rem, calc(100vw - 2rem)); padding: 1rem; }
+.product-metric-context { margin: 0 0 .75rem; font-size: .875rem; overflow-wrap: anywhere; }
+.product-metric-scroll { max-height: 62vh; overflow: auto; padding: .45rem .5rem 0; border-top: 1px solid var(--line); }

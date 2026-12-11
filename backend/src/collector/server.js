@@ -17,6 +17,7 @@ const summaryPath = '/api/compass/summary'
 const manualSummaryPath = '/api/compass/summary/manual'
 const statusPath = '/api/compass/status'
 const operationStatusPath = '/api/compass/operation-status'
+const productsPath = '/api/compass/products'
 const streamPath = '/api/compass/stream'
 const userscriptPath = '/compass_collector.user.js'
 const userscript = path.resolve(__dirname, '../../../frontend/src/compass_collector.user.js')
@@ -411,7 +412,7 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
         deliverSummaries()
         return
       }
-      if (![statusPath, eventsPath, shopsPath, streamPath, operationStatusPath].includes(route)) throw new RequestError(404, '接口不存在。')
+      if (![statusPath, eventsPath, shopsPath, streamPath, operationStatusPath, productsPath].includes(route)) throw new RequestError(404, '接口不存在。')
       if ((route === eventsPath || route === shopsPath) && req.method === 'POST') {
         if (!allowedWrite(req, origin)) throw new RequestError(403, '采集脚本来源无效。')
         const payload = await readJson(req)
@@ -434,6 +435,10 @@ function createCollectorServer({ databasePath = defaultDatabase, webDirectory = 
       if (!allowedRead(req, origin)) throw new RequestError(403, '请从本机访问采集数据。')
       if (route === operationStatusPath) {
         writeJson(res, 200, store.operationStatus(readLimit(url), readBefore(url), readShopId(url)))
+        return
+      }
+      if (route === productsPath) {
+        writeJson(res, 200, store.productsStatus(readShopId(url)))
         return
       }
       if (route === streamPath) {
