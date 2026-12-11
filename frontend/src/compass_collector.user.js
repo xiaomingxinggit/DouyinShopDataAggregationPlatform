@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         抖音电商罗盘 单店监听
 // @namespace    douyin-shop-data-aggregation-platform
-// @version      0.6.0
+// @version      0.6.1
 // @description  监听罗盘经营概况，支持三店切换及自动或手动同步。
+// @updateURL    https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
+// @downloadURL  https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js
 // @match        https://compass.jinritemai.com/*
 // @run-at       document-start
 // @grant        unsafeWindow

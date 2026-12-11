@@ -20,6 +20,12 @@
 
 用 `npm test` 验证采集和归档，用 `npm run build` 构建 Web、Electron 主进程和 preload。需要启动桌面入口时，单独运行 `npm run desktop`。若通过 `PORT` 修改服务端口，同步修改脚本的本机地址。
 
+## 油猴脚本自动更新
+
+旧版脚本需要先覆盖安装一次 **0.6.1** 或更新版本，可用总控右上角的更新入口，也可从 GitHub 安装。 [GitHub 脚本安装入口](https://raw.githubusercontent.com/xiaomingxinggit/DouyinShopDataAggregationPlatform/refs/heads/master/frontend/src/compass_collector.user.js)
+
+在 Tampermonkey 的「脚本更新」设置中启用定期检查和「自动安装」。后续发布脚本时提高 `@version` 并推送到 GitHub 的 `master` 分支，Tampermonkey 会在下次检查时下载并安装新版。 [Tampermonkey 更新设置](https://www.tampermonkey.net/changelog.php?locale=en&more=true&show=dhdg)
+
 ## 钉钉三店经营汇总
 
 在项目根目录创建 `.env`，填入钉钉群机器人的完整 Webhook 地址与加签密钥。Git 会忽略此文件。Web、Electron 和手动试发共用这份配置。
@@ -29,7 +35,7 @@ DINGTALK_WEBHOOK_URL=https://oapi.dingtalk.com/robot/send?access_token=你的访
 DINGTALK_SECRET=你的SEC加签密钥
 ```
 
-重启 Web 或 Electron 总控，通过总控更新油猴脚本至 **0.6.0**。在罗盘选择周期并点击「一键采集三店」。同一任务的三家店铺全部同步归档后，后台会向钉钉群发送一条汇总。手动同步模式下，点「立即同步」后才会发送。
+重启 Web 或 Electron 总控，并安装当前版本的油猴脚本。在罗盘选择周期并点击「一键采集三店」。同一任务的三家店铺全部同步归档后，后台会向钉钉群发送一条汇总。手动同步模式下，点「立即同步」后才会发送。
 
 汇总按店铺分段，并按交易、结算、退款和流量列出该次罗盘返回的指标。罗盘缺报会标明指标数。后台对同一组回包去重，发送失败时保留待发汇总并重试，结果可在总控服务日志查看。
 
