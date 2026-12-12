@@ -1,7 +1,11 @@
 /backend/data/
 /dist/
 /dist-electron/
-/node_modules/
+node_modules/
+/output/
+/release/
 /.env
-/.env.dingtalk.local
+/.env.*
+*.local
+*.log
 npm-debug.log*

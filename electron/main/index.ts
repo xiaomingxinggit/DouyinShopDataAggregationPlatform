@@ -1,124 +1,104 @@
-import { app, BrowserWindow, dialog, shell } from 'electron'
-import { once } from 'node:events'
-import type { Server } from 'node:http'
-import { createRequire } from 'node:module'
+import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createRunner } from './runner.mjs'
+import { listReports, readReport, reportDirectory } from '../../scripts/compass/storage.mjs'
+import type { Query, TaskKind } from '../../src/runtime'
 
-type Collector = { server: Server; close: () => Promise<void> }
+const preload = fileURLToPath(new URL('../preload/index.cjs', import.meta.url))
+const renderer = fileURLToPath(new URL('../../dist/desktop/index.html', import.meta.url))
+const devServer = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL
+const root = app.isPackaged ? process.resourcesPath : app.getAppPath()
+const reports = app.isPackaged ? app.getPath('userData') : root
 
-const require = createRequire(import.meta.url)
-const root = app.getAppPath()
-const { createCollectorServer, HOST, DEFAULT_PORT } = require(join(root, 'backend/src/collector/server.js')) as {
-  createCollectorServer: (options: { sendSummary?: (content: string) => Promise<void> }) => Collector
-  HOST: string
-  DEFAULT_PORT: number
-}
-const { configuredDingTalkSender } = require(join(root, 'backend/src/notifications/dingtalk.js')) as {
-  configuredDingTalkSender: () => ((content: string) => Promise<void>) | undefined
-}
-const serviceMarker = 'douyin-shop-data-aggregation-platform'
+// 保留外置脚本的相对路径和 queryPage.toString()，避免打包器改写浏览器执行的函数。
+const runner = createRunner(async (query, log) => {
+  const entry = pathToFileURL(join(root, 'scripts/compass/task.mjs')).href
+  const { runCompass } = await import(/* @vite-ignore */ entry)
+  return runCompass(query, { root: reports, log })
+}, state => {
+  for (const win of BrowserWindow.getAllWindows()) win.webContents.send('compass:change', state)
+  if (state.status !== 'running' && !BrowserWindow.getAllWindows().length && process.platform !== 'darwin') {
+    app.quit()
+  }
+})
 
-let mainWindow: BrowserWindow | null = null
-let collector: Collector | null = null
-let localOrigin: string
-let shuttingDown = false
-
-async function hasCollector(origin: string) {
-  try {
-    const response = await fetch(`${origin}/api/compass/status`, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(1500),
+function registerHandlers() {
+  function handle<T>(channel: string, action: (input: T) => unknown) {
+    ipcMain.handle(channel, (event, input: T) => {
+      const frame = event.senderFrame
+      if (!frame || frame !== event.sender.mainFrame ||
+          new URL(frame.url).href !== new URL(devServer || pathToFileURL(renderer)).href) {
+        throw new Error('无法从此页面操作任务')
+      }
+      return action(input)
     })
-    const recognized = response.ok && response.headers.get('X-Compass-Service') === serviceMarker
-    await response.body?.cancel()
-    if (!recognized) throw new Error('本机采集端口已被其他服务占用。')
-    return true
-  } catch (error) {
-    if ((error as { cause?: { code?: string } }).cause?.code === 'ECONNREFUSED') return false
-    throw error
   }
+  handle('compass:start', (input: Query) => runner.start(input))
+  handle('compass:state', runner.snapshot)
+  handle('compass:list', (kind: TaskKind) => listReports(reports, kind))
+  handle('compass:read', (id: string) => readReport(reports, id))
+  handle('compass:folder', async (id: string) => {
+    const error = await shell.openPath(await reportDirectory(reports, id))
+    if (error) throw new Error('无法打开报表文件夹')
+  })
 }
 
-async function startCollector() {
-  const port = Number(process.env.PORT ?? DEFAULT_PORT)
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 须为 1 到 65535。')
-  const origin = `http://${HOST}:${port}`
-  if (await hasCollector(origin)) return origin
-
-  const local = createCollectorServer({ sendSummary: configuredDingTalkSender() })
-  try {
-    local.server.listen(port, HOST)
-    await once(local.server, 'listening')
-  } catch (error) {
-    await local.close()
-    if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && await hasCollector(origin)) return origin
-    throw error
-  }
-  collector = local
-  return origin
-}
-
-async function openWindow() {
-  const win = new BrowserWindow({
-    title: '罗盘采集总控',
-    width: 1440,
-    height: 920,
+async function createWindow() {
+  const window = new BrowserWindow({
+    width: 1160,
+    height: 880,
+    minWidth: 360,
+    minHeight: 440,
+    show: false,
+    autoHideMenuBar: true,
+    backgroundColor: '#f5f6fa',
     webPreferences: {
-      preload: fileURLToPath(new URL('../preload/index.cjs', import.meta.url)),
-      nodeIntegration: false,
+      preload,
       contextIsolation: true,
+      nodeIntegration: false,
       sandbox: true,
     },
   })
-  mainWindow = win
-  win.on('closed', () => { mainWindow = null })
 
-  const installUrl = `${localOrigin}/compass_collector.user.js`
-  function openInstaller(url: string) {
-    if (url === installUrl) void shell.openExternal(url).catch(console.error)
+  window.once('ready-to-show', () => window.show())
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+
+  if (devServer) {
+    await window.loadURL(devServer)
+  } else {
+    await window.loadFile(renderer)
   }
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    openInstaller(url)
-    return { action: 'deny' }
-  })
-  win.webContents.on('will-navigate', (event, url) => {
-    if (url === `${localOrigin}/`) return
-    event.preventDefault()
-    openInstaller(url)
-  })
-  win.webContents.on('will-redirect', event => event.preventDefault())
-
-  await win.loadURL(`${localOrigin}/`)
 }
 
-function showStartupError(error: unknown) {
-  dialog.showErrorBox('罗盘采集总控启动失败', error instanceof Error ? error.message : String(error))
+function openWindow() {
+  void createWindow().catch((error: unknown) => {
+    console.error('Unable to load the app window.', error)
+    app.quit()
+  })
+}
+
+function restoreWindow() {
+  const [win] = BrowserWindow.getAllWindows()
+  if (!win) return openWindow()
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+}
+
+if (!app.requestSingleInstanceLock()) {
   app.quit()
-}
-
-if (app.requestSingleInstanceLock()) {
-  app.on('second-instance', () => {
-    if (mainWindow?.isMinimized()) mainWindow.restore()
-    mainWindow?.focus()
-  })
-  app.whenReady().then(async () => {
-    localOrigin = await startCollector()
-    await openWindow()
-    app.on('activate', () => { if (!mainWindow) void openWindow().catch(showStartupError) })
-  }).catch(showStartupError)
-
-  app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-  app.on('before-quit', event => {
-    if (!collector) return
-    event.preventDefault()
-    if (shuttingDown) return
-    shuttingDown = true
-    void collector.close().catch(console.error).finally(() => {
-      collector = null
-      app.quit()
-    })
-  })
 } else {
-  app.quit()
+  app.on('second-instance', restoreWindow)
+  void app.whenReady().then(() => {
+    registerHandlers()
+    openWindow()
+    app.on('activate', restoreWindow)
+  })
 }
+
+app.on('window-all-closed', () => {
+  // 让正在执行的查询完成入库，并在 finally 中断开自己的 Chrome 会话。
+  if (process.platform !== 'darwin' && runner.snapshot().status !== 'running') app.quit()
+})

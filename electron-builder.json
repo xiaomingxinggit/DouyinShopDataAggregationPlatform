@@ -1,0 +1,48 @@
+{
+  "appId": "local.douyinshop.compass",
+  "productName": "罗盘任务总控台",
+  "asar": true,
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/desktop/**",
+    "dist-electron/main/index.js",
+    "dist-electron/preload/index.cjs"
+  ],
+  "extraResources": [
+    {
+      "from": "scripts/compass",
+      "to": "scripts/compass",
+      "filter": ["*.mjs", "!*.test.mjs"]
+    },
+    {
+      "from": "playwright-cli",
+      "to": "playwright-cli",
+      "filter": [
+        "playwright-cli.js",
+        "skillCheck.js",
+        "package.json",
+        "LICENSE"
+      ]
+    },
+    {
+      "from": "playwright-cli/node_modules/playwright",
+      "to": "playwright-cli/node_modules/playwright"
+    },
+    {
+      "from": "playwright-cli/node_modules/playwright-core",
+      "to": "playwright-cli/node_modules/playwright-core"
+    }
+  ],
+  "win": {
+    "target": "nsis",
+    "signAndEditExecutable": false
+  },
+  "mac": {
+    "target": "zip"
+  },
+  "linux": {
+    "target": "AppImage"
+  }
+}

@@ -2,31 +2,40 @@
   "name": "douyin-shop-data-aggregation-platform",
   "version": "0.1.0",
   "private": true,
-  "main": "dist-electron/main/index.mjs",
+  "description": "抖音电商罗盘任务总控台",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist-electron/main/index.js",
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "vite build",
-    "build:web": "vite build --mode web",
-    "server": "npm run build:web && node backend/src/index.js",
-    "desktop": "npm run build && electron .",
-    "dingtalk:send": "node backend/src/notifications/dingtalk.js",
-    "test": "node --test tests/*.test.js",
+    "compass": "node scripts/compass/index.mjs",
+    "test": "node --test scripts/compass/*.test.mjs",
+    "test:web": "node scripts/web/popups.e2e.mjs && node scripts/web/settings.e2e.mjs && node scripts/web/shops.e2e.mjs && node scripts/web/rankings.e2e.mjs && node scripts/web/rank-flow.e2e.mjs && node scripts/web/overview-fallback.e2e.mjs",
+    "dev": "npm run dev:web",
+    "dev:web": "vite --host 127.0.0.1",
+    "dev:desktop": "vite --config vite.desktop.config.ts",
+    "build": "npm run build:web",
+    "build:web": "npm run typecheck && vite build",
+    "prebuild:desktop": "node playwright-cli/playwright-cli.js --version",
+    "build:desktop": "npm run typecheck && vite build --config vite.desktop.config.ts && electron-builder --publish never",
+    "preview:web": "vite preview --host 127.0.0.1",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7"
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "@types/react": "^19.2.16",
-    "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.2",
-    "electron": "^42.1.0",
-    "typescript": "~6.0.3",
-    "vite": "^8.0.16",
-    "vite-plugin-electron": "^1.0.1"
+    "@types/react": "19.2.16",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.0.2",
+    "electron": "42.1.0",
+    "electron-builder": "26.8.1",
+    "typescript": "6.0.3",
+    "vite": "8.0.16",
+    "vite-plugin-electron": "1.0.1"
   }
 }
