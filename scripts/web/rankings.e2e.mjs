@@ -1,17 +1,12 @@
 // 使用独立 Chrome 和临时目录。只替换浏览器采集结果，保留总控台、任务锁和报表读写。
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import react from '@vitejs/plugin-react'
-import { createServer } from 'vite'
-import { chromium } from '../../playwright-cli/node_modules/playwright-core/index.mjs'
+import { join } from 'node:path'
+import { offlineConsole } from './offline-console.mjs'
 import { runCompass } from '../compass/task.mjs'
-import { compassApi } from './compass.mjs'
-import { assertNoReportFiles, storedReports, testServerFs } from './storage.e2e.mjs'
+import { assertNoReportFiles, storedReports } from './storage.e2e.mjs'
 
-const root = resolve(import.meta.dirname, '../..')
 const temp = await mkdtemp(join(tmpdir(), 'compass-rankings-web-'))
 const shop = 'chikoku鞋类旗舰店'
 const product = { kind: 'product', period: '实时' }
@@ -29,7 +24,7 @@ const samples = {
 const visits = []
 const errors = []
 const resume = Promise.withResolvers()
-let browser, vite, web
+let web, close
 
 function execute(query, log, token, signal) {
   return runCompass(query, {
@@ -55,7 +50,7 @@ async function verifyPeriods(names, selected) {
 }
 
 async function verifyEmpty() {
-  await web.getByText('还没有报表，首次采集完成后会显示在这里。').waitFor()
+  await web.getByText('暂无报表', { exact: true }).waitFor()
   assert.equal(await history().count(), 0)
   assert.match(await web.getByRole('log').innerText(), /等待执行任务/)
 }
@@ -118,38 +113,17 @@ async function verifyReport(query, name) {
 }
 
 try {
-  const tokens = { read: async () => '', source: async () => 'manual' }
-  const api = compassApi(temp, execute, tokens)
-  vite = await createServer({
-    root, configFile: false, envFile: false, cacheDir: join(temp, 'vite'),
-    plugins: [react(), { name: 'offline-rankings', configureServer(server) { server.middlewares.use(api) } }],
-    optimizeDeps: { entries: ['index.html'] },
-    server: {
-      host: '127.0.0.1', cors: false, watch: null, hmr: false,
-      fs: testServerFs(root, temp),
-    },
-  })
-  // 操作系统分配临时端口，不占用用户开发服务的默认端口。
-  vite.httpServer.listen(0, '127.0.0.1')
-  await once(vite.httpServer, 'listening')
-  const local = 'http://127.0.0.1:' + vite.httpServer.address().port
-  browser = await chromium.launch({ channel: 'chrome', headless: true,
-    args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-background-networking'] })
-  web = await browser.newPage({ serviceWorkers: 'block', acceptDownloads: true, viewport: { width: 1366, height: 768 } })
-  web.setDefaultTimeout(10000)
-  web.on('pageerror', error => errors.push(error.message))
-  await web.route('**/*', route => {
-    const url = new URL(route.request().url())
-    if (url.origin === local && !url.pathname.includes('/output/') && !url.pathname.includes('/backend/data/')) return route.continue()
-    errors.push('已阻止访问测试环境外的资源')
-    return route.abort()
-  })
-  await web.goto(local, { waitUntil: 'domcontentloaded' })
+  const app = await offlineConsole(temp, execute, errors)
+  web = app.web
+  close = app.close
   await verifyEmpty()
   await radio('chikoku女鞋旗舰店').check()
   await radio('合作').check()
   await button('近7天').click()
-  await tab('经营概况').press('ArrowRight')
+  await tab('首页').press('ArrowRight')
+  assert.ok(await tab('交易').evaluate(node => node === document.activeElement))
+  await tab('商品卡').click()
+  await tab('商品卡列表').press('End')
   assert.ok(await tab('行业与竞争').evaluate(node => node === document.activeElement))
   await verifyPeriods(['实时', '近1天', '近7天', '近30天'], '实时')
   await radio('近1天').check()
@@ -163,11 +137,12 @@ try {
   assert.deepEqual(visits, [])
   await runTask(product)
   await verifyReport(product, '商品榜单')
-  await tab('经营概况').click()
+  await tab('首页').click()
   await verifyEmpty()
   assert.ok(await radio('chikoku女鞋旗舰店').isChecked())
   assert.ok(await radio('合作').isChecked())
   assert.equal(await button('近7天').getAttribute('aria-pressed'), 'true')
+  await tab('商品卡').click()
   await tab('行业与竞争').click()
   await tab('商家榜单').click()
   await verifyEmpty()
@@ -184,7 +159,6 @@ try {
   console.log('已核对经营概况与两种榜单的独立配置、周期、运行锁、单次采集、历史详情和 CSV 下载')
 } finally {
   resume.resolve()
-  await browser?.close()
-  await vite?.close()
+  await close?.()
   await rm(temp, { recursive: true, force: true, maxRetries: 3 })
 }

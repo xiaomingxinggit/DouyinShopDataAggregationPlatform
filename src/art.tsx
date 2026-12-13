@@ -17,7 +17,6 @@ const paths = {
   folder: 'M2 8V6q0-2 2-2h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V8Zm0 2h20',
   upload: 'M12 15V3m-5 5 5-5 5 5M4 14v5q0 2 2 2h12q2 0 2-2v-5',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4',
-  info: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0Zm-10-1v5m0-9v.4',
   report: 'M6 3h8l5 5v11q0 2-2 2H6q-2 0-2-2V5q0-2 2-2Zm7 0v6h6m-11 7v-2m4 2v-5m3 5v-3',
   chart: 'M4 20v-8m7 8V4m7 16V9',
 }
@@ -40,10 +39,10 @@ export function Mark() {
   </svg>
 }
 
-export function Banner({ industry }: { industry: boolean }) {
+export function Banner({ title, detail }: { title: string; detail: string }) {
   return <section className="banner" aria-label="当前任务">
     <div>
-      <h1>{industry ? '行业与竞争' : '经营概况采集'}</h1>
+      <h1>{title}</h1>
       <div className="metadata">
         <span><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24">
           <rect width="24" height="24" rx="6" fill="#14151b"/>
@@ -51,7 +50,7 @@ export function Banner({ industry }: { industry: boolean }) {
           <use href="#note" x="-1.4" y="-1.4" style={{filter:'brightness(0) invert(85%) sepia(55%) saturate(1000%) hue-rotate(115deg)'}}/>
           <path d="M12.5 4H15a5 5 0 0 0 4.4 4.5v2.2a7 7 0 0 1-4.5-1.5V15a5 5 0 1 1-4.8-5v2.6a2.5 2.5 0 1 0 2.4 2.4Z" fill="#fff"/>
         </svg>抖音电商罗盘</span>
-        <span><Icon name="chart" size={16}/>{industry ? '女鞋榜单' : '48 项指标'}</span>
+        <span><Icon name="chart" size={16}/>{detail}</span>
         <span><Icon name="report" size={17}/>SQLite 归档</span>
       </div>
     </div>

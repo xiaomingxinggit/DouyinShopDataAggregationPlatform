@@ -1,4 +1,6 @@
 import { parseRanking } from './ranking.mjs'
+import { isSection } from './sections.mjs'
+import { parseSectionReport } from './section-report.mjs'
 import { presetDays, reportId, reportRows } from './report.mjs'
 import { shopNames } from './shops.mjs'
 
@@ -17,12 +19,14 @@ export function reportFileId(report) {
   return reportId(report) + ('kind' in report ? '_' + report.kind : '')
 }
 
-/** @returns {{from: string, to: string, fetchedAt: string, shop?: string, preset?: import('./report.mjs').OverviewPreset, metricCount?: number, scopes: string[], rows: {label: string, values: string[]}[]} | ReturnType<typeof parseRanking>} */
+/** @returns {{from: string, to: string, fetchedAt: string, shop?: string, preset?: import('./report.mjs').OverviewPreset, metricCount?: number, scopes: string[], rows: {label: string, values: string[]}[]} | ReturnType<typeof parseRanking> | ReturnType<typeof parseSectionReport>} */
 export function parseReport(data) {
   const { from, to, fetchedAt, shop, reports, preset } = data ?? {}
   if (shop !== undefined && !shopNames.includes(shop)) throw new Error('报表店铺无效')
-  if (!validDay(from) || !validDay(to) || from > to || Date.parse(to) - Date.parse(from) >= 31 * 86400000 ||
+  const maxDays = isSection(data.kind) && data.period === '大促' ? 366 : 31
+  if (!validDay(from) || !validDay(to) || from > to || Date.parse(to) - Date.parse(from) >= maxDays * 86400000 ||
       !validInstant(fetchedAt)) throw new Error('报表日期无效')
+  if (isSection(data.kind)) return parseSectionReport(data)
   if ('kind' in data) return parseRanking(data)
   // 历史报表只核对周期跨度，不能再按今天计算日期。
   if (preset !== undefined && Date.parse(to) - Date.parse(from) !== (presetDays(preset) - 1) * 86400000) {

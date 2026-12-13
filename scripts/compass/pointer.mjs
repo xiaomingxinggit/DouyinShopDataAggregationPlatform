@@ -1,7 +1,8 @@
 // 这两个函数会序列化到罗盘临时页中。指针只展示操作，实际输入由 Playwright 发送。
-export function installPointer(origin) {
-  if (window !== window.top || location.origin !== origin ||
-      !['/shop', '/shop/chance/merchandise-shop-rank', '/shop/chance/merchandise-product-rank'].includes(location.pathname)) return
+export function installPointer(scope) {
+  const origin = typeof scope === 'string' ? scope : scope.origin
+  const paths = typeof scope === 'string' ? ['/shop', '/shop/chance/merchandise-shop-rank', '/shop/chance/merchandise-product-rank'] : [scope.path]
+  if (window !== window.top || location.origin !== origin || !paths.includes(location.pathname)) return
 
   function mount() {
     if (document.querySelector('[data-compass-pointer]')) return

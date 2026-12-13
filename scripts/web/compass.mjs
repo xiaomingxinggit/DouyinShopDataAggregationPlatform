@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { listReports, readReport, readReportFiles } from '../compass/storage.mjs'
+import { listReports, readReport, readReportFiles, readStoredReport } from '../compass/storage.mjs'
+import { isSection } from '../compass/sections.mjs'
 import { createRunner } from '../../electron/main/runner.mjs'
 import { createTokenStore, normalizeToken } from './token.mjs'
 
@@ -83,6 +84,12 @@ export function compassApi(root, execute, tokens = createTokenStore()) {
     try {
       if (action === 'list') return send(200, await listReports(root, input?.kind))
       if (action === 'report') return send(200, await readReport(root, input?.id))
+      if (action === 'json') {
+        // 新分区在采集页已清洗，旧经营报表可能带原始请求，仅开放已有的 CSV 导出。
+        const report = await readStoredReport(root, input?.id)
+        if (!isSection(report.kind)) return send(404, '该报表不支持下载 JSON')
+        return send(200, report)
+      }
       if (action === 'csv') {
         const { csv } = await readReportFiles(root, input?.id)
         res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8' })

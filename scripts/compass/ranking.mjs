@@ -44,7 +44,7 @@ export function parseRanking(data) {
 }
 
 // 可见的商品名、店名等来自页面。防止表格软件把文本当成公式执行。
-function csvCell(value) {
+export function csvCell(value) {
   const text = /^[\t\r\n]|^\s*[=+\-@＝＋－＠]|^\d{16,}$/u.test(value) ? "'" + value : value
   return /[",\r\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text
 }

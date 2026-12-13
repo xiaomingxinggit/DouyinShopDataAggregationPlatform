@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Icon } from './art'
 import { ConnectionSettings } from './ConnectionSettings'
 import { Dialog } from './Dialog'
+import { playwrightExtensionUrl } from './runtime'
 import { desktop, localWeb, tasks, type TokenSource } from './taskClient'
 
 const scrollKey = 'compass:autoScroll'
@@ -49,13 +50,16 @@ export function SystemSettings({ source, update, scroll, close }: {
         {item('push')}
       </nav>
       <section key={active} id="settings-content" aria-labelledby="settings-heading">
-        <h3 id="settings-heading">{sections[active]}</h3>
+        <header className="settings-heading">
+          <h3 id="settings-heading">{sections[active]}</h3>
+          {active === 'connection' && <a href={playwrightExtensionUrl} target="_blank" rel="noopener noreferrer">
+            安装 Playwright 扩展
+          </a>}
+        </header>
         {active === 'basic' && <>
           {tasks && <label className="scroll-preference">
-            <span>自动滚动运行日志
-              <small id="scroll-description">{scroll.temporary ? '无法保存偏好，本次打开期间有效。' : '有新日志时，自动滚动到最新一条。'}</small>
-            </span>
-            <input type="checkbox" role="switch" aria-label="自动滚动运行日志" aria-describedby="scroll-description"
+            <span>自动滚动运行日志{scroll.temporary && <small role="status">偏好未保存，仅本次有效</small>}</span>
+            <input type="checkbox" role="switch" aria-label="自动滚动运行日志"
               checked={scroll.enabled} onChange={e => scroll.change(e.target.checked)}/>
           </label>}
           <dl className="system-info">
@@ -66,9 +70,9 @@ export function SystemSettings({ source, update, scroll, close }: {
         </>}
         {active === 'connection' && (localWeb
           ? <ConnectionSettings source={source} update={update} close={close}/>
-          : <p className="connection-help">{desktop
-            ? '桌面端使用启动时的环境变量或 Chrome 扩展手动配对。'
-            : '使用 npm run dev 启动本地 Web 总控台后，可在这里配置 Chrome 自动配对。'}</p>)}
+          : <dl className="system-info">
+            <dt>配对方式</dt><dd>{desktop ? '扩展手动确认 / 环境变量' : '命令行'}</dd>
+          </dl>)}
       </section>
     </div>
   </Dialog>

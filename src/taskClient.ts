@@ -49,11 +49,11 @@ export async function connection(action: 'status' | 'save' | 'clear', token?: st
   return (await response.json()).source
 }
 
-export async function downloadCsv(id: string, shop?: string) {
-  const response = await request('csv', { id })
+export async function downloadReport(id: string, format: 'csv' | 'json', shop?: string) {
+  const response = await request(format, { id })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(await response.blob())
-  link.download = (shop ? shop + '_' : '') + id + '.csv'
+  link.download = (shop ? shop + '_' : '') + id + '.' + format
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
 }

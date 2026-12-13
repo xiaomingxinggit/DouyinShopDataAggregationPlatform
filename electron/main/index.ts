@@ -1,9 +1,9 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRunner } from './runner.mjs'
 import { listReports, readReport, reportDirectory } from '../../scripts/compass/storage.mjs'
-import type { Query, TaskKind } from '../../src/runtime'
+import { playwrightExtensionUrl, type Query, type TaskKind } from '../../src/runtime'
 
 const preload = fileURLToPath(new URL('../preload/index.cjs', import.meta.url))
 const renderer = fileURLToPath(new URL('../../dist/desktop/index.html', import.meta.url))
@@ -62,7 +62,14 @@ async function createWindow() {
   })
 
   window.once('ready-to-show', () => window.show())
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (url === playwrightExtensionUrl) {
+      void shell.openExternal(playwrightExtensionUrl).catch(() => {
+        dialog.showErrorBox('无法打开 Chrome 应用商店', '请检查系统默认浏览器设置。')
+      })
+    }
+    return { action: 'deny' }
+  })
   window.webContents.on('will-navigate', (event) => event.preventDefault())
 
   if (devServer) {

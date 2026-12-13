@@ -10,7 +10,7 @@ export function Tabs<T extends string>({ label, panel, names, active, select }: 
 }) {
   const keys = Object.keys(names) as T[]
   return <div className="tabs" role="tablist" aria-label={label}>
-    {keys.map((key, index) => <button type="button" key={key} role="tab" id={key + '-tab'}
+    {keys.map((key, index) => <button type="button" key={key} role="tab" id={panel + '-' + key + '-tab'}
       aria-controls={panel} aria-selected={active === key} tabIndex={active === key ? 0 : -1}
       onClick={() => select(key)} onKeyDown={event => {
         let next
@@ -21,7 +21,7 @@ export function Tabs<T extends string>({ label, panel, names, active, select }: 
         else return
         event.preventDefault()
         select(keys[next])
-        document.getElementById(keys[next] + '-tab')?.focus()
+        document.getElementById(panel + '-' + keys[next] + '-tab')?.focus()
       }}>{names[key]}</button>)}
   </div>
 }
@@ -48,6 +48,5 @@ export function RankingFields({ query, disabled, change }: {
         </label>)}
       </div>
     </fieldset>
-    <p className="ranking-note">仅用当前账号采集本榜单一次，不切换店铺。</p>
   </>
 }

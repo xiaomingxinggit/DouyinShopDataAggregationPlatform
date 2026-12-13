@@ -1,6 +1,9 @@
 import type { overviewPresets } from '../scripts/compass/console.mjs'
 import type { parseReport } from '../scripts/compass/preview.mjs'
 import type { rankingPeriods } from '../scripts/compass/ranking.mjs'
+import { sections, type SectionKind, type SectionQuery } from '../scripts/compass/sections.mjs'
+
+export type { SectionKind, SectionQuery }
 
 export type OverviewQuery = {
   kind?: undefined
@@ -13,9 +16,13 @@ export type OverviewQuery = {
 export type RankingKind = keyof typeof rankingPeriods
 export type RankingPeriod = typeof rankingPeriods[RankingKind][number]
 export type RankingQuery = { kind: RankingKind; period: RankingPeriod }
-export type Query = OverviewQuery | RankingQuery
-export type TaskKind = 'overview' | RankingKind
-export const taskNames = { overview: '经营概况', product: '商品榜单', merchant: '商家榜单' }
+export type Query = OverviewQuery | RankingQuery | SectionQuery
+export type TaskKind = 'overview' | RankingKind | SectionKind
+export const taskNames: Record<TaskKind, string> = {
+  overview: '经营概况', product: '商品榜单', merchant: '商家榜单',
+  ...Object.fromEntries(Object.entries(sections).map(([key, s]) => [key, s.title])) as Record<SectionKind, string>,
+}
+export const playwrightExtensionUrl = 'https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm'
 export type TaskState = {
   status: 'idle' | 'running' | 'success' | 'error'
   waitingForVerification?: boolean

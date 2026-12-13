@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { withChrome } from './chrome.mjs'
@@ -12,6 +16,32 @@ const [official, shoes, women] = shopNames
 const restored = { shop: women, responses: [] }
 const paused = { error: 'verification' }
 const cleared = { waiting: false }
+
+test('Windows 桌面版通过真实 CLI 启动守护进程并到达扩展检测，缺少扩展时不暴露路径',
+  { skip: process.platform !== 'win32' }, async t => {
+    // 隔离 Chrome 默认配置。不打开已登录浏览器，也无需在测试机安装扩展。
+    const root = await mkdtemp(join(tmpdir(), 'compass desktop-'))
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }))
+    const daemon = join(root, 'daemon')
+    const electron = createRequire(import.meta.url)('electron')
+    const entry = new URL('chrome.mjs', import.meta.url)
+    const result = spawnSync(electron, ['--input-type=module', '-e', `
+      import { withChrome } from ${JSON.stringify(entry.href)}
+      await withChrome(() => process.exit(2), { cwd: process.cwd(), token: '', log() {} })
+        .catch(error => console.log(error.message))
+    `], {
+      cwd: root, encoding: 'utf8', timeout: 20000, windowsHide: true,
+      env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, ELECTRON_RUN_AS_NODE: '1',
+        PWTEST_DAEMON_SESSION_DIR: daemon, PLAYWRIGHT_MCP_EXTENSION_TOKEN: '' },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const logs = (await readdir(daemon, { recursive: true })).filter(file => file.endsWith('.err'))
+    assert.equal(logs.length, 1)
+    const log = await readFile(join(daemon, logs[0]), 'utf8')
+    assert.doesNotMatch(log, /too many arguments/)
+    assert.match(result.stdout, /Chrome 默认配置中未找到 Playwright 扩展/)
+    assert.ok(!result.stdout.includes(root))
+  })
 
 // 只替代 CLI 边界，逐次返回页面事件，记录每次调用收到的业务参数。
 function fixture(...events) {
@@ -182,6 +212,35 @@ test('访问失败且清理失败时同时提示两个问题', async () => {
     if (args.includes('attach')) return {}
     throw new Error(message)
   } }), /访问罗盘失败.*无法清理/)
+})
+
+test('采集只清理本次 CLI 的临时日志，出错时也保留其他会话和历史文件', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'compass-log-'))
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 4 }))
+  const previous = join(cwd, '.playwright-cli', 'console-existing.log')
+  await mkdir(join(cwd, '.playwright-cli'))
+  await writeFile(previous, 'existing')
+  for (const failure of [null, 'attach', 'run-code', 'detach']) {
+    const commands = []
+    async function run(args, message, dir) {
+      commands.push(dir)
+      const log = join(dir, '.playwright-cli', 'console-sample.log')
+      if (args.includes('attach')) {
+        await mkdir(join(dir, '.playwright-cli'), { recursive: true })
+        await writeFile(log, 'https://example.invalid/?token=TEST')
+      }
+      if (args.includes('detach')) assert.match(await readFile(log, 'utf8'), /token=TEST/)
+      if (failure && args.includes(failure)) throw new Error(failure)
+      return { shop: official }
+    }
+    const result = await withChrome(() => 'ok', { cwd, run, token: 'test' }).catch(error => error.message)
+    assert.equal(result, failure || 'ok')
+    assert.equal(new Set(commands).size, 1)
+    assert.notEqual(commands[0], cwd)
+    assert.deepEqual(await readdir(cwd), ['.playwright-cli'])
+    assert.deepEqual(await readdir(join(cwd, '.playwright-cli')), ['console-existing.log'])
+    assert.equal(await readFile(previous, 'utf8'), 'existing')
+  }
 })
 
 test('命令入口在访问 Chrome 前拦截无效参数，不向输出回显敏感参数', () => {

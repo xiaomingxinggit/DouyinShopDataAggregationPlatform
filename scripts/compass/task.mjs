@@ -3,7 +3,8 @@ import { withChrome } from './chrome.mjs'
 import { failureMessage, validateQuery } from './console.mjs'
 import { rankingCategory, rankingTitles } from './ranking.mjs'
 import { buildRequests, readMetrics } from './report.mjs'
-import { selectShops } from './shops.mjs'
+import { selectShops, shopNames } from './shops.mjs'
+import { sections } from './sections.mjs'
 import { saveReport } from './storage.mjs'
 
 export const projectRoot = resolve(import.meta.dirname, '../..')
@@ -19,7 +20,13 @@ async function saveOverview(root, { from, to, shop, preset }, requests, response
     }
   })
 
-  const metadata = { from, to, shop, preset, fetchedAt: new Date().toISOString() }
+  const actualFrom = responses[0].from ?? from
+  const actualTo = responses[0].to ?? to
+  if (responses.some(item => (item.from ?? from) !== actualFrom || (item.to ?? to) !== actualTo)) {
+    throw new Error('各销售类型的实际日期不一致，请稍后重新采集')
+  }
+  if (actualTo !== to) log('罗盘最近更新至 ' + actualTo + '，按实际日期归档')
+  const metadata = { from: actualFrom, to: actualTo, shop, preset, fetchedAt: new Date().toISOString() }
   const id = await saveReport(root, { ...metadata, reports })
   for (const { scope, values } of reports) {
     const missing = Object.values(values).filter(value => value === '').length
@@ -51,21 +58,30 @@ export async function runCompass(input, {
 } = {}) {
   const query = validateQuery(input)
   const options = { cwd: join(root, 'output/playwright'), log, token, signal }
-  if ('kind' in query) return runRanking(query, root, connect, options)
+  const section = 'filters' in query && sections[query.kind]
+  if ('kind' in query && !section) return runRanking(query, root, connect, options)
   const { from, to, scope, shop, preset } = query
-  const shops = selectShops(shop)
-  const requests = buildRequests(from, to, scope, preset)
+  const shops = section?.single ? [undefined] : selectShops(shop)
+  const requests = section ? [] : buildRequests(from, to, scope, preset)
   const failures = []
   let lastId
   let saved = 0
   try {
     await connect(async visit => {
       for (const [index, name] of shops.entries()) {
-        const progress = message => log(`[${index + 1}/${shops.length}] ${name} ${message}`)
-        progress('正在采集…')
+        const label = name ?? '当前授权店铺'
+        const progress = message => log(`[${index + 1}/${shops.length}] ${label} ${message}`)
+        progress(section ? '正在采集' + section.title + ' · ' + query.period : '正在采集…')
         try {
-          const responses = await visit(name, requests)
-          lastId = await saveOverview(root, { from, to, shop: name, preset }, requests, responses, progress)
+          if (section) {
+            const result = await visit(name, [], query)
+            if (!shopNames.includes(result?.shop) || name && result.shop !== name) throw new Error('报表与目标店铺不符')
+            lastId = await saveReport(root, { ...query, ...result, fetchedAt: new Date().toISOString() })
+            progress('已采集 ' + result.parts.length + ' 页 · ' + result.from + (result.to === result.from ? '' : ' 至 ' + result.to))
+          } else {
+            const responses = await visit(name, requests)
+            lastId = await saveOverview(root, { from, to, shop: name, preset }, requests, responses, progress)
+          }
           saved++
           progress('已保存到 SQLite · ' + lastId)
         } catch (error) {
@@ -73,7 +89,7 @@ export async function runCompass(input, {
           if (signal?.aborted) throw error
           const reason = '采集失败，' + failureMessage(error)
           progress(reason)
-          failures.push(name + ' ' + reason)
+          failures.push(label + ' ' + reason)
           if (error.fatal === true) {
             const skipped = shops.slice(index + 1)
             if (skipped.length) failures.push('任务已中止，未采集 ' + skipped.join('、'))

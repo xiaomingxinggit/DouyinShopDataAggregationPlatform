@@ -2,10 +2,16 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { maxReportBytes, parseReport, reportFileId } from './preview.mjs'
+import { isSection } from './sections.mjs'
+import { sectionCsv } from './section-report.mjs'
 import { rankingCsv } from './ranking.mjs'
 import { toCsv } from './report.mjs'
 import { shopIds } from './shops.mjs'
+
+// 单店视频与商品明细可达数千行。压缩存放，不改变已有报表表结构和读取上限。
+const sectionLimit = 128 * 1024 * 1024
 
 export function databasePath(root) {
   return join(root, 'backend', 'data', 'compass.sqlite')
@@ -51,6 +57,18 @@ function withDatabase(root, write, operation) {
           BEGIN
             UPDATE compass_reports SET summary_json = NULL WHERE id = NEW.id;
           END;
+        CREATE TABLE IF NOT EXISTS compass_sections (
+          id TEXT PRIMARY KEY, kind TEXT NOT NULL, shop_id TEXT NOT NULL, shop TEXT NOT NULL,
+          date_from TEXT NOT NULL, date_to TEXT NOT NULL, fetched_at TEXT NOT NULL,
+          summary_json TEXT CHECK (json_valid(summary_json)), payload BLOB NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS compass_sections_history
+          ON compass_sections (kind, fetched_at DESC, id DESC, summary_json);
+        CREATE TRIGGER IF NOT EXISTS compass_sections_invalidate_summary
+          AFTER UPDATE ON compass_sections WHEN NEW.summary_json IS NOT NULL
+          BEGIN
+            UPDATE compass_sections SET summary_json = NULL WHERE id = NEW.id;
+          END;
       `)
     } else if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compass_reports'").get()) {
       return
@@ -67,6 +85,16 @@ export async function saveReport(root, report) {
   const id = reportFileId(preview)
   const { shop, from, to, fetchedAt } = preview
   const kind = 'kind' in preview ? preview.kind : 'overview'
+  if (isSection(kind)) {
+    const json = JSON.stringify(report)
+    if (Buffer.byteLength(json) > sectionLimit) throw new Error('单店报表超过大小限制，请缩短所选时间范围')
+    const payload = gzipSync(json, { level: 3 })
+    withDatabase(root, true, db => db.prepare(`
+      INSERT INTO compass_sections (id, kind, shop_id, shop, date_from, date_to, fetched_at, summary_json, payload)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, kind, shopIds[shop], shop, from, to, fetchedAt, JSON.stringify(summary), payload))
+    return id
+  }
   const json = JSON.stringify(kind === 'overview' ? report : preview)
   if (Buffer.byteLength(json) > maxReportBytes) throw new Error('报表超过大小限制')
   // 每家店的全部销售类型、或全部榜单页校验通过后，一条 INSERT 原子提交。
@@ -78,7 +106,9 @@ export async function saveReport(root, report) {
 }
 
 function decode(row) {
-  const data = JSON.parse(row.report_json)
+  const data = JSON.parse(row.payload
+    ? gunzipSync(row.payload, { maxOutputLength: sectionLimit }).toString('utf8')
+    : row.report_json)
   const preview = parseReport(data)
   if (reportFileId(preview) !== row.id || (preview.shop ?? null) !== row.shop ||
       (preview.shop ? shopIds[preview.shop] : null) !== row.shop_id ||
@@ -90,36 +120,48 @@ function decode(row) {
 }
 
 /** @param {string} root
- *  @param {'overview'|'product'|'merchant'} [kind]
+ *  @param {'overview'|'product'|'merchant'|import('./sections.mjs').SectionKind} [kind]
  */
 export async function listReports(root, kind) {
-  if (kind !== undefined && !['overview', 'product', 'merchant'].includes(kind)) throw new Error('报表类型无效')
+  if (kind !== undefined && !isSection(kind) && !['overview', 'product', 'merchant'].includes(kind)) throw new Error('报表类型无效')
   return withDatabase(root, false, db => {
     const items = []
     // 直接从覆盖索引读取摘要。外部修改记录会触发摘要失效，此时才重新校验原文。
-    const query = db.prepare('SELECT id, summary_json FROM compass_reports' +
-      (kind ? ' WHERE kind = ?' : '') + ' ORDER BY fetched_at DESC, id DESC')
-    const detail = db.prepare('SELECT * FROM compass_reports WHERE id = ?')
-    for (const { id, summary_json } of query.iterate(...(kind ? [kind] : []))) {
-      try {
-        if (summary_json !== null) {
-          items.push({ id, ...JSON.parse(summary_json) })
-        } else {
-          const { rows, ...summary } = decode(detail.get(id)).detail
-          items.push(summary)
+    const tables = []
+    if (!isSection(kind)) tables.push('compass_reports')
+    if ((!kind || isSection(kind)) && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compass_sections'").get()) {
+      tables.push('compass_sections')
+    }
+    for (const table of tables) {
+      const query = db.prepare('SELECT id, summary_json FROM ' + table +
+        (kind ? ' WHERE kind = ?' : '') + ' ORDER BY fetched_at DESC, id DESC')
+      const detail = db.prepare('SELECT * FROM ' + table + ' WHERE id = ?')
+      for (const { id, summary_json } of query.iterate(...(kind ? [kind] : []))) {
+        try {
+          if (summary_json !== null) {
+            items.push({ id, ...JSON.parse(summary_json) })
+          } else {
+            const { rows, ...summary } = decode(detail.get(id)).detail
+            items.push(summary)
+          }
+        } catch {
+          // 单份损坏的报表不影响其他历史记录。
         }
-      } catch {
-        // 单份损坏的报表不影响其他历史记录。
       }
     }
+    if (tables.length > 1) items.sort((a, b) => b.fetchedAt.localeCompare(a.fetchedAt) || b.id.localeCompare(a.id))
     return items
   }) ?? []
 }
 
 function lookup(root, id) {
-  if (typeof id !== 'string' || !/^\d[\dTZ._-]+(?:_(?:merchant|product))?$/.test(id)) throw new Error('报表编号无效')
+  const section = typeof id === 'string' && isSection(id.split('_').at(-1))
+  if (typeof id !== 'string' || !(section ? /^\d[\dTZ._-]+_[a-zA-Z]+$/ : /^\d[\dTZ._-]+(?:_(?:merchant|product))?$/).test(id)) {
+    throw new Error('报表编号无效')
+  }
   try {
-    const row = withDatabase(root, false, db => db.prepare('SELECT * FROM compass_reports WHERE id = ?').get(id))
+    const table = section ? 'compass_sections' : 'compass_reports'
+    const row = withDatabase(root, false, db => db.prepare('SELECT * FROM ' + table + ' WHERE id = ?').get(id))
     if (row) return decode(row)
   } catch {
     // 不将 SQLite 诊断或 JSON 原文传给渲染进程。
@@ -136,6 +178,7 @@ export async function readStoredReport(root, id) {
 }
 
 function csvFor(data) {
+  if (isSection(data.kind)) return sectionCsv(data)
   return 'kind' in data ? rankingCsv(data) : toCsv(data.reports, data.shop)
 }
 

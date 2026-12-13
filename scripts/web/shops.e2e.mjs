@@ -334,7 +334,9 @@ function observePointer(site) {
 }
 
 async function runCli(args, failure, cwd, token) {
-  assert.equal(cwd, join(temp, 'output/playwright'))
+  const sessionId = args.find(arg => /^-(?:s|-session)=/.test(arg)).split('=')[1]
+  assert.match(sessionId, /^compass-/)
+  assert.equal(cwd, join(temp, 'output/playwright', sessionId))
   if (args.includes('attach')) {
     assert.equal(Boolean(token), session.auto)
     const ctx = await browser.newContext({ serviceWorkers: 'block', reducedMotion: 'no-preference' })
@@ -597,7 +599,7 @@ try {
     return route.abort()
   })
   await web.goto(local, { waitUntil: 'domcontentloaded' })
-  await web.getByText('还没有报表，首次采集完成后会显示在这里。').waitFor()
+  await web.getByText('暂无报表', { exact: true }).waitFor()
   assert.ok(await web.getByRole('radio', { name: '全部 3 家店' }).isChecked())
   assert.ok(await web.getByRole('radio', { name: '全部类型' }).isChecked())
   await checkPresets()

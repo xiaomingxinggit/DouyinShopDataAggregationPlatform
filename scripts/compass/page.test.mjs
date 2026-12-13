@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { matchOverview, checkedShop } from './page.mjs'
+import { matchOverview, checkedShop, publishedRange } from './page.mjs'
 import { buildRequests, origin } from './report.mjs'
 import { shopIds, shopNames } from './shops.mjs'
 
@@ -11,6 +11,23 @@ const params = {
   date_type: '999', operate_type: '1', activity_id: '', index_selected: 'income_amt,pay_amt',
 }
 const url = (update = {}) => base + '?' + new URLSearchParams({ ...params, ...update })
+
+test('凌晨快捷周期按罗盘已发布日期对齐，不能缩短周期或影响实时和自定义', () => {
+  const expected = { ...target, preset: '近7天', from: '2026-12-06', to: '2026-12-12' }
+  const actual = new URL(url({ begin_date: '2026/12/05 00:00:00', date_type: '21' }))
+  const adjusted = publishedRange(expected, actual)
+  assert.deepEqual(adjusted, { ...expected, from: '2026-12-05', to: '2026-12-11' })
+  assert.ok(matchOverview(actual.href, adjusted, origin))
+  assert.equal(matchOverview(url({ date_type: '21' }), adjusted, origin), null)
+  for (const preset of ['实时', undefined]) {
+    const strict = { ...expected, preset }
+    assert.equal(publishedRange(strict, actual), strict)
+  }
+  const old = new URL(url({ end_date: '2026/12/01 00:00:00' }))
+  assert.equal(publishedRange(expected, old), expected)
+  assert.deepEqual(publishedRange({ period: '近1天', from: expected.to, to: expected.to }, actual),
+    { period: '近1天', from: '2026-12-11', to: '2026-12-11' })
+})
 
 test('经营概况按官方快捷周期编码匹配，近1天与同日自定义互不混用', () => {
   for (const [preset, date_type] of Object.entries({ 实时: '1', 近1天: '20', 近7天: '21', 近30天: '23' })) {

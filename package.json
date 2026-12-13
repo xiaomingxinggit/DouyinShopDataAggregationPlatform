@@ -1,6 +1,6 @@
 {
   "name": "douyin-shop-data-aggregation-platform",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "抖音电商罗盘任务总控台",
   "type": "module",
@@ -12,7 +12,7 @@
   "scripts": {
     "compass": "node scripts/compass/index.mjs",
     "test": "node --test scripts/compass/*.test.mjs",
-    "test:web": "node scripts/web/popups.e2e.mjs && node scripts/web/settings.e2e.mjs && node scripts/web/shops.e2e.mjs && node scripts/web/rankings.e2e.mjs && node scripts/web/rank-flow.e2e.mjs && node scripts/web/overview-fallback.e2e.mjs",
+    "test:web": "node scripts/web/popups.e2e.mjs && node scripts/web/settings.e2e.mjs && node scripts/web/shops.e2e.mjs && node scripts/web/rankings.e2e.mjs && node scripts/web/rank-flow.e2e.mjs && node scripts/web/overview-fallback.e2e.mjs && node scripts/web/sections-flow.e2e.mjs && node scripts/web/sections.e2e.mjs",
     "dev": "npm run dev:web",
     "dev:web": "vite --host 127.0.0.1",
     "dev:desktop": "vite --config vite.desktop.config.ts",

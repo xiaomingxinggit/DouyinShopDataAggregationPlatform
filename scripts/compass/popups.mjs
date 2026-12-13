@@ -1,7 +1,9 @@
 // 在采集临时页内执行。切店可能重载文档，也可能只往同一个页面追加弹窗。
-export function installPopupCleanup(origin) {
+export function installPopupCleanup(scope) {
+  const origin = typeof scope === 'string' ? scope : scope.origin
+  const paths = typeof scope === 'string' ? ['/shop', '/shop/chance/merchandise-shop-rank', '/shop/chance/merchandise-product-rank'] : [scope.path]
   if (window !== window.top || location.origin !== origin) return
-  const installed = Symbol.for('compass-popup-cleanup')
+  const installed = Symbol.for('compass-popup-cleanup' + (scope.path ?? ''))
   if (window[installed]) return
   const modal = '[role="dialog"][aria-modal="true"]'
   const protectedControls = '#captcha_container, #compass-shop-header, [class*="roleList"], .cp-index-config-drawer,' +
@@ -24,7 +26,7 @@ export function installPopupCleanup(origin) {
   }
 
   function clearNotices() {
-    if (!['/shop', '/shop/chance/merchandise-shop-rank', '/shop/chance/merchandise-product-rank'].includes(location.pathname)) return
+    if (!paths.includes(location.pathname)) return
     for (const dialog of document.querySelectorAll(modal)) {
       if (!dialog.checkVisibility({ visibilityProperty: true }) || !dialog.querySelector('button[aria-label*="关闭"]') ||
           dialog.closest(protectedControls) || dialog.querySelector(protectedControls + ', ' + modal)) continue

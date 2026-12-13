@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { failureMessage, validateQuery } from '../../scripts/compass/console.mjs'
 import { rankingTitles } from '../../scripts/compass/ranking.mjs'
+import { sections } from '../../scripts/compass/sections.mjs'
 
 /**
  * @param {(query: import('../../src/runtime').Query, log: (message: string, options?: {waitingForVerification?: boolean}) => void, signal: AbortSignal) => Promise<string>} execute
@@ -34,7 +35,11 @@ export function createRunner(execute, publish) {
     controller = new AbortController()
     const { signal } = controller
     state = { status: 'running', query, logs: [] }
-    if ('kind' in query) {
+    if ('filters' in query) {
+      const section = sections[query.kind]
+      update('开始采集 ' + section.title + ' · ' + query.period + ' · ' +
+        (section.single ? '当前授权店铺' : query.shop || '全部三店') + ' · ' + Object.values(query.filters).join(' / '))
+    } else if ('kind' in query) {
       update('开始采集 ' + rankingTitles[query.kind] + ' · ' + query.period)
     } else {
       const range = query.from === query.to ? query.from : query.from + ' 至 ' + query.to

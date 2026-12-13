@@ -1,6 +1,6 @@
 import { presetRange } from './report.mjs'
 import { validateRanking, rankingCategory } from './ranking.mjs'
-import { checkedShop, dateFields, pageControls } from './page.mjs'
+import { checkedShop, dateFields, pageControls, publishedRange } from './page.mjs'
 import { decodeRankPage } from './rank-decode.mjs'
 
 export function rankTarget(input, now = Date.now()) {
@@ -119,19 +119,20 @@ export async function queryRankPage(page, { session, origin, auto, shopIds, targ
       await visible(text(header, current))
       await checkIdentity('/shop')
       // 只在完全没有目标请求时启用缓存回退。慢响应、接口错误或验证提示均不触发补发。
-      const direct = await observe(url => matchRank(url, origin, target, 1), openBoard, { noRequestTimeout: 2600 })
-      const { response, info } = direct ?? await observe(url => matchRank(url, origin, alternate, 1),
+      const direct = await observe(url => matchRank(url, origin, publishedRange(target, url), 1), openBoard, { noRequestTimeout: 2600 })
+      const { response, info } = direct ?? await observe(url => matchRank(url, origin, publishedRange(alternate, url), 1),
         () => period(alternate.period))
       if (!response.ok()) issue('rankResponse')
       await confirmFilters()
       data = await response.json()
       pageSize = info.pageSize
       state.source = response.request().url()
+      state.range = publishedRange(target, new URL(state.source))
       if (!direct) {
         if (data?.st !== 0) issue('rankResponse')
         // 备用周期只提供同榜单、同类目的请求模板，不能把备用数据写进目标报表。
         const source = new URL(state.source)
-        for (const [key, value] of Object.entries(dateFields({ ...target, preset: target.period }))) {
+        for (const [key, value] of Object.entries(dateFields({ ...state.range, preset: target.period }))) {
           source.searchParams.set(key, value)
         }
         state.source = source.href
@@ -143,7 +144,7 @@ export async function queryRankPage(page, { session, origin, auto, shopIds, targ
       await confirmFilters()
       const url = new URL(state.source)
       url.searchParams.set('page_no', String(pageNo))
-      const match = matchRank(url, origin, target, pageNo)
+      const match = matchRank(url, origin, state.range, pageNo)
       if (!match) issue(stage)
       pageSize = match.pageSize
       const result = await readPage(url)
@@ -155,7 +156,7 @@ export async function queryRankPage(page, { session, origin, auto, shopIds, targ
     if (data?.st !== 0) issue('rankResponse')
     stage = 'rankData'
     const result = decodeRankPage(target.kind, data, pageNo, pageSize)
-    return { ...result, pageSize, shop: state.expected, replayed: state.shown !== target.period }
+    return { ...result, pageSize, shop: state.expected, from: state.range.from, to: state.range.to, replayed: state.shown !== target.period }
   } catch (error) {
     if (shop.isClosed()) return { error: 'closed' }
     if (error.message === 'verification' || await verification.isVisible()) return { error: 'verification' }

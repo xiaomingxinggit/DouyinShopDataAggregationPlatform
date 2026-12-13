@@ -225,6 +225,7 @@ test('列表和详情不暴露原始请求及响应，下载与入库报表的 C
   const detail = await (await request('report', { id })).json()
   assert.equal(detail.rows.length, 48)
   assert.doesNotMatch(JSON.stringify([detail, list]), /private/)
+  assert.equal((await request('json', { id })).status, 404)
   const csv = await request('csv', { id })
   assert.deepEqual(Buffer.from(await csv.arrayBuffer()), Buffer.from(toCsv(reports)))
 })

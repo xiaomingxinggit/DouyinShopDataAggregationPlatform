@@ -9,6 +9,17 @@ export function dateFields({ from, to, preset }) {
   return { begin_date: day(from), end_date: day(to), date_type: type }
 }
 
+// 凌晨罗盘的最新业务日可能仍为前天。只平移快捷周期，调用方仍逐项核对日期、周期码和业务条件。
+export function publishedRange(target, url) {
+  if (!['近1天', '近7天', '近30天'].includes(target.preset ?? target.period)) return target
+  const end = url.searchParams.get('end_date')
+  if (!/^\d{4}\/\d{2}\/\d{2} 00:00:00$/.test(end)) return target
+  const to = end.slice(0, 10).replaceAll('/', '-')
+  const gap = Date.parse(target.to) - Date.parse(to)
+  if (![86400000, 2 * 86400000].includes(gap)) return target
+  return { ...target, from: new Date(Date.parse(target.from) - gap).toISOString().slice(0, 10), to }
+}
+
 export function matchOverview(value, target, origin) {
   const url = new URL(value)
   if (url.origin !== origin || url.pathname !== '/compass_api/shop/common/homepage/core_index_v3') return null
@@ -40,7 +51,7 @@ export function checkedShop(data, ids, target) {
 }
 
 // 两类任务共用相同的前台操作、验证守卫与被动监听。stage 用于把异常转为当前步骤的提示。
-export function pageControls(shop, origin, stage) {
+export function pageControls(shop, origin, stage, sectionPath) {
   const verification = shop.locator('#captcha_container:visible')
   const header = shop.locator('#compass-shop-header .ecom-dropdown-trigger')
   const text = (parent, value) => parent.getByText(value, { exact: true })
@@ -57,7 +68,7 @@ export function pageControls(shop, origin, stage) {
     if (url.origin !== origin) issue(stage())
     const result = await shop.evaluate(async value => {
       if (new URL(value).origin !== location.origin) return null
-      const response = await fetch(value, { method: 'GET', credentials: 'same-origin',
+      const response = await fetch(value, { method: 'GET', credentials: 'same-origin', cache: 'no-store',
         redirect: 'error', signal: AbortSignal.timeout(25000) })
       return { status: response.status, body: await response.text() }
     }, url.href)
@@ -149,19 +160,43 @@ export function pageControls(shop, origin, stage) {
   async function activate() {
     await shop.bringToFront()
     // 自动配对时多次调用会复用临时页。切店整页重载时由初始化脚本重新挂载。
-    const installed = Symbol.for('compass-page-controls')
+    const scope = sectionPath ? { origin, path: sectionPath } : origin
+    const installed = Symbol.for('compass-page-controls' + (sectionPath ?? ''))
     if (!shop[installed]) {
-      await shop.addInitScript(installPointer, origin)
-      await shop.addInitScript(installPopupCleanup, origin)
+      await shop.addInitScript(installPointer, scope)
+      await shop.addInitScript(installPopupCleanup, scope)
       shop[installed] = true
     }
-    await shop.evaluate(installPointer, origin)
-    await shop.evaluate(installPopupCleanup, origin)
+    await shop.evaluate(installPointer, scope)
+    await shop.evaluate(installPopupCleanup, scope)
   }
-  return { verification, header, text, tab, issue, ready, visible, point, click, observe, account, activate, readPage }
+  async function dayCell(day) {
+    const panels = shop.locator('.aurora-picker-panel:visible')
+    const cells = panels.locator('td.aurora-picker-cell-in-view[title]')
+    const cell = panels.locator('td.aurora-picker-cell-in-view[title="' + day + '"]')
+    const month = date => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7))
+    await visible(panels.first())
+    for (;;) {
+      if (await cell.count()) {
+        if (await cell.count() !== 1 || await cell.evaluate(n => n.classList.contains('aurora-picker-cell-disabled'))) issue('date')
+        return cell
+      }
+      const first = await cells.first().getAttribute('title', { timeout: 4000 })
+      const distance = month(day) - month(first)
+      if (!distance) issue('date')
+      const step = Math.abs(distance) >= 12 ? 'super-' : ''
+      const direction = distance < 0 ? 'prev' : 'next'
+      const button = panels.locator('.aurora-picker-header-' + step + direction + '-btn:visible').first()
+      await click(button)
+      await panels.first().locator('td.aurora-picker-cell-in-view[title="' + first + '"]')
+        .waitFor({ state: 'hidden', timeout: 4000 })
+    }
+  }
+
+  return { verification, header, text, tab, issue, ready, visible, point, click, observe, account, activate, readPage, dayCell }
 }
 
-export async function queryPage(page, { origin, auto, shopIds, target, expected, requests = [], session, resume, metrics, preload }) {
+export async function queryPage(page, { origin, auto, shopIds, target, expected, requests = [], session, resume, metrics, preload, reload }) {
   const context = page.context()
   const key = Symbol.for(session)
   const pending = context[key]
@@ -174,7 +209,7 @@ export async function queryPage(page, { origin, auto, shopIds, target, expected,
   }
   let stage = 'login'
   let current = expected
-  const { verification, header, text, tab, issue, ready, visible, point, click, observe, account, activate, readPage } =
+  const { verification, header, text, tab, issue, ready, visible, point, click, observe, account, activate, readPage, dayCell } =
     pageControls(shop, origin, () => stage)
   const homeKey = Symbol.for(session + ':home')
   let home = context[homeKey]
@@ -199,7 +234,7 @@ export async function queryPage(page, { origin, auto, shopIds, target, expected,
   }
 
   async function selectShop() {
-    if (!auto || !expected || resume) {
+    if (!auto || !expected || resume || reload) {
       const data = await captureRealtime(() => account('get_account_info', () => shop.goto(origin + '/shop', {
         waitUntil: 'domcontentloaded', timeout: 25000,
       })))
@@ -268,44 +303,28 @@ export async function queryPage(page, { origin, auto, shopIds, target, expected,
     return changed
   }
 
-  async function dayCell(day) {
-    const panels = shop.locator('.aurora-picker-panel:visible')
-    const cells = panels.locator('td.aurora-picker-cell-in-view[title]')
-    const cell = panels.locator('td.aurora-picker-cell-in-view[title="' + day + '"]')
-    const month = date => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7))
-    await visible(panels.first())
-    for (;;) {
-      if (await cell.count()) {
-        if (await cell.count() !== 1 || await cell.evaluate(n => n.classList.contains('aurora-picker-cell-disabled'))) issue('date')
-        return cell
-      }
-      const first = await cells.first().getAttribute('title', { timeout: 4000 })
-      const distance = month(day) - month(first)
-      if (!distance) issue('date')
-      const step = Math.abs(distance) >= 12 ? 'super-' : ''
-      const direction = distance < 0 ? 'prev' : 'next'
-      const button = panels.locator('.aurora-picker-header-' + step + direction + '-btn:visible').first()
-      await click(button)
-      await panels.first().locator('td.aurora-picker-cell-in-view[title="' + first + '"]')
-        .waitFor({ state: 'hidden', timeout: 4000 })
-    }
-  }
-
   // 页面有多组同名快捷按钮。第一组是顶部经营概况，其余属于下方的流量等模块。
   const shortcut = name => tab(name).first()
   const active = control => control.evaluate(n => !!n.closest('.aurora-tabs-tab-active'))
 
+  function matchPeriod(url, selection) {
+    const range = publishedRange(selection, url)
+    const info = matchOverview(url.href, range, origin)
+    return info && { ...info, from: range.from, to: range.to }
+  }
+
   async function fallback(selection) {
     const days = selection.preset === '近1天' ? 7 : 1
     const alternate = { ...selection, ...recentDays(days), preset: '近' + days + '天' }
-    const { response, info } = await observe(url => matchOverview(url.href, alternate, origin),
+    const { response, info } = await observe(url => matchPeriod(url, alternate),
       () => click(shortcut(alternate.preset)))
     if (!response.ok() || (await response.json())?.st !== 0) issue('response')
     await confirmHeader()
     if (!Object.keys(metrics).every(id => info.selectedKeys.includes(id))) issue('incomplete')
     const url = new URL(response.request().url())
-    for (const [key, value] of Object.entries(dateFields(selection))) url.searchParams.set(key, value)
-    const match = matchOverview(url.href, selection, origin)
+    const range = publishedRange(selection, url)
+    for (const [key, value] of Object.entries(dateFields(range))) url.searchParams.set(key, value)
+    const match = matchPeriod(url, range)
     if (!match) issue('response')
     const data = await readPage(url)
     return { ...data, ...match, fallback: alternate.preset }
@@ -318,7 +337,7 @@ export async function queryPage(page, { origin, auto, shopIds, target, expected,
       stage = 'scope'
       await confirmHeader()
       const scope = tab(selection.scope)
-      const match = url => matchOverview(url.href, selection, origin)
+      const match = url => matchPeriod(url, selection)
       const primary = action => observe(match, action, { noRequestTimeout: 2600 })
       let answer
       if (selection.preset) {
